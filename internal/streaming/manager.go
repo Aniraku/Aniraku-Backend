@@ -267,6 +267,11 @@ func (m *Manager) GetSourcesForProvider(ctx context.Context, episode int, provid
 // never affects them.
 const zokoPaused = false
 
+// animeggEnabled is the operator switch for the AnimeGG collector
+// (2026-12-01): removed from the lineup under the no-embed policy. Tests
+// flip it on to exercise the fan-out/last-good paths; production stays off.
+var animeggEnabled = false
+
 // GetSourcesForProviderWithSlug is the frontend-aware streaming entry point.
 // slug is accepted for API compatibility; the Anikoto resolver maps AniList
 // IDs itself, so the slug is unused today.
@@ -395,8 +400,10 @@ func (m *Manager) getSourcesForProviderWithSlug(ctx context.Context, episode int
 		}
 		return nil, fmt.Errorf("kaa: no sources for this episode")
 	case "animegg", "sunny", "yolky", "eggy", "taiyaki":
-		// Family plus cute aliases (normalization above already maps
-		// them; the aliases here cover direct switch hits).
+		// Removed from the lineup (2026-12-01, operator): no embed policy.
+		if !animeggEnabled {
+			return nil, fmt.Errorf("animegg is not available")
+		}
 		result, err := m.tryAnimeGG(ctx, animeID, episode, lang, quality)
 		if err != nil {
 			return nil, err
@@ -519,10 +526,13 @@ func (m *Manager) getSourcesForProviderWithSlug(ctx context.Context, episode int
 			candidates = append(candidates,
 				func() (*core.StreamResult, error) { return m.tryZoko(ctx, animeID, episode, lang, quality) })
 		}
+		if animeggEnabled {
+			candidates = append(candidates, func() (*core.StreamResult, error) {
+				return m.tryAnimeGG(ctx, animeID, episode, lang, quality)
+			})
+		}
 		candidates = append(candidates, func() (*core.StreamResult, error) {
 			return m.tryNiN(ctx, animeID, episode, lang, quality)
-		}, func() (*core.StreamResult, error) {
-			return m.tryAnimeGG(ctx, animeID, episode, lang, quality)
 		}, func() (*core.StreamResult, error) {
 			return m.tryZenbu(ctx, animeID, episode, lang, quality)
 		}, func() (*core.StreamResult, error) {
@@ -559,16 +569,12 @@ func containsHentai(genres []string) bool {
 }
 
 // collectorBudget: wall-clock ceiling for every fan-out collector (each
-// provider plus the downloads fetch). Cold /servers latency is its
-// slowest collector; the budget is 4s (was 12s, 2026-11-05): the timing
-// distribution over 40 fan-outs showed four providers hanging to the old
-// 12s ceiling (anixo max 10.8s, megavid/aniwaves/animegg 12s) while every
-// fast collector finishes in under 3s, and even the first 6s ceiling left
-// a 6.4s wall-clock tail. The budget never strands finished work: inner
-// ops inherit this deadline, so a cut collector returns what it already
-// gathered, and cut providers keep serving their 2h last-good stability
-// lists - a hang costs at most 4s of tail. Var so tests can shrink it.
-var collectorBudget = 4 * time.Second
+// provider plus the downloads fetch). Raised 4s -> 6s (2026-12-01): the new
+// VPS egress is slower to the Cloudflare-fronted catalogs (animegg's search
+// alone measured 3.2s), so the old 4s ceiling cut off AnimeGG/Novuscloud
+// before their search+embed+probe chain could finish. The fan-out lifetime
+// (15s) still bounds the request; only a hanging provider pays the extra 2s.
+var collectorBudget = 6 * time.Second
 
 const serverFanOutLifetime = 15 * time.Second
 
@@ -690,7 +696,7 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 		{"zoko", &zkServers, m.collectZokoServers, !zokoPaused},
 		{"supaplay", &nnServers, m.collectNiNServers, !hentai},
 		{"kaa", &kaServers, m.collectKaaServers, !hentai},
-		{"animegg", &agServers, m.collectAnimeGGServers, !hentai},
+		{"animegg", &agServers, m.collectAnimeGGServers, animeggEnabled && !hentai},
 		// {"aniwaves", &awServers, m.collectAniWavesServers, !hentai}, // disabled (2026-11-05, operator): its edges hang to the collector budget (12s stalls, breaker strikes 6-9) and the operator dropped it from the lineup
 
 		{"megavid", &mvServers, m.collectMegaVidServers, !hentai},

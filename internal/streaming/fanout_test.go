@@ -29,6 +29,8 @@ func (errTransport) RoundTrip(*http.Request) (*http.Response, error) {
 // again: with a single fixture provider and dead network elsewhere, the
 // listing must return well inside the tripwire carrying Sunny.
 func TestFindAllServersCompletes(t *testing.T) {
+	animeggEnabled = true
+	t.Cleanup(func() { animeggEnabled = false })
 	f := newAnimeGGFixture(t)
 	ag := NewAnimeGGProvider(zerolog.Nop(), f.base, f.base+"/anilist")
 	ag.client = f.server.Client()
@@ -69,6 +71,8 @@ func TestFindAllServersCompletes(t *testing.T) {
 }
 
 func TestFindAllServersHonorsHentaiCollectorGate(t *testing.T) {
+	animeggEnabled = true
+	t.Cleanup(func() { animeggEnabled = false })
 	f := newAnimeGGFixture(t)
 	ag := NewAnimeGGProvider(zerolog.Nop(), f.base, f.base+"/anilist")
 	ag.client = f.server.Client()
@@ -86,6 +90,8 @@ func TestFindAllServersHonorsHentaiCollectorGate(t *testing.T) {
 }
 
 func TestFindAllServersRetainsProviderAfterTransientCollectorFailure(t *testing.T) {
+	animeggEnabled = true
+	t.Cleanup(func() { animeggEnabled = false })
 	f := newAnimeGGFixture(t)
 	ag := NewAnimeGGProvider(zerolog.Nop(), f.base, f.base+"/anilist")
 	ag.client = f.server.Client()
