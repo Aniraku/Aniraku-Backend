@@ -1407,6 +1407,15 @@ func (h *Handlers) rewriteHLSPlaylist(content, baseURL, headersJSON, proxyBase, 
 	if headersJSON != "" {
 		headersParam = "&headers=" + url.QueryEscape(headersJSON)
 	}
+	// Sealed headers for child k-links. When PROXY_LINK_KEY is configured,
+	// every rewritten child (variant, audio, segment, key) is sealed into
+	// /api/v1/proxy?k=… instead of exposing the raw upstream URL + provider
+	// headers in the query. The Pages media shield resolves these the same
+	// way it resolves top-level source links.
+	var childHeaders map[string]string
+	if headersJSON != "" {
+		_ = json.Unmarshal([]byte(headersJSON), &childHeaders)
+	}
 	// Child URIs are STABLE across sessions on purpose: identical upstream
 	// bytes get identical proxy URLs, so a shared edge cache (Cloudflare)
 	// serves repeat views instead of every playback re-burning EC2 egress.
@@ -1419,6 +1428,18 @@ func (h *Handlers) rewriteHLSPlaylist(content, baseURL, headersJSON, proxyBase, 
 	alParam := ""
 	if al != "" {
 		alParam = "&al=" + al
+	}
+
+	// proxyChild wraps one child URI. k-links are preferred (opaque, sealed
+	// headers); the raw ?url= form remains the fallback when PROXY_LINK_KEY
+	// is not configured (tests / legacy deployments).
+	proxyChild := func(rawURL string) string {
+		if len(proxyLinkKeyBytes) == 32 {
+			if link, err := mintProxyLink(rawURL, childHeaders); err == nil {
+				return proxyBase + link + alParam
+			}
+		}
+		return fmt.Sprintf("%s/api/v1/proxy?url=%s%s%s", proxyBase, url.QueryEscape(rawURL), headersParam, alParam)
 	}
 
 	isEncrypted := false
@@ -1466,8 +1487,7 @@ func (h *Handlers) rewriteHLSPlaylist(content, baseURL, headersJSON, proxyBase, 
 				}
 				learnPlaylistTarget(absoluteURL)
 				if !megaSegmentHost(absoluteURL) && (needsProxyRewrite(absoluteURL) || headersJSON != "") {
-					proxied := fmt.Sprintf("%s/api/v1/proxy?url=%s%s%s", proxyBase, url.QueryEscape(absoluteURL), headersParam, alParam)
-					return fmt.Sprintf("URI=\"%s\"", proxied)
+					return fmt.Sprintf("URI=\"%s\"", proxyChild(absoluteURL))
 				}
 				return fmt.Sprintf("URI=\"%s\"", absoluteURL)
 			})
@@ -1514,7 +1534,7 @@ func (h *Handlers) rewriteHLSPlaylist(content, baseURL, headersJSON, proxyBase, 
 				if megaSegmentHost(absoluteURL) {
 					lines[i] = keyTag + "\n" + absoluteURL
 				} else if headersJSON != "" || needsProxyRewrite(absoluteURL) {
-					lines[i] = keyTag + "\n" + fmt.Sprintf("%s/api/v1/proxy?url=%s%s%s", proxyBase, url.QueryEscape(absoluteURL), headersParam, alParam)
+					lines[i] = keyTag + "\n" + proxyChild(absoluteURL)
 				} else {
 					lines[i] = keyTag + "\n" + absoluteURL
 				}
@@ -1525,7 +1545,7 @@ func (h *Handlers) rewriteHLSPlaylist(content, baseURL, headersJSON, proxyBase, 
 		if megaSegmentHost(absoluteURL) {
 			lines[i] = absoluteURL
 		} else if headersJSON != "" || needsProxyRewrite(absoluteURL) {
-			lines[i] = fmt.Sprintf("%s/api/v1/proxy?url=%s%s%s", proxyBase, url.QueryEscape(absoluteURL), headersParam, alParam)
+			lines[i] = proxyChild(absoluteURL)
 		} else {
 			lines[i] = absoluteURL
 		}
