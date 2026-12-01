@@ -44,6 +44,17 @@ var novuscloudMirrors = []novuscloudMirror{
 	{mirror: "hd-4", server: "Lyra"},
 }
 
+// novuscloudResolveOrder is the mirror-resolution order. hd-4 ("Lyra") is
+// deliberately last: its /stream/getSources endpoint answers with a
+// deterministic ~5-8s server-side delay (measured live 2026-12-01 from two
+// unrelated egresses, every title, fresh token, cf-cache-status: DYNAMIC),
+// while hd-1..hd-3 answer in 0.2-0.9s. Resolving the slow mirror first
+// consumed the whole collector budget, and the outage breaker then paused
+// every mirror for 10 minutes. The getSources token is NOT bound to the
+// embed path that minted it, so any fast mirror's token resolves quickly;
+// ordering the fast mirrors first keeps the fan-out inside budget.
+var novuscloudResolveOrder = []string{"hd-1", "hd-2", "hd-3", "hd-4"}
+
 // novuscloudServerNames maps mirror IDs to cute space-themed server names.
 var novuscloudServerNames = map[string]string{
 	"hd-1": "Nova",
@@ -157,9 +168,16 @@ func (p *NovuscloudProvider) FindEpisodes(ctx context.Context, providerID string
 	return nil, nil
 }
 
-// FindEpisodeSource resolves all mirrors for one episode, in parallel,
-// keeping only the URLs that survive a segment-depth probe. Each mirror's
-// sources are published under that mirror's own server name.
+// FindEpisodeSource resolves mirrors for one episode in novuscloudResolveOrder
+// (fast mirrors first), returning as soon as one mirror yields sources. Each
+// mirror's sources are published under that mirror's own server name.
+//
+// Resolution is sequential rather than a parallel fan-out on purpose: the
+// getSources token is not bound to the embed path that minted it, so the
+// first fast mirror answers for the whole provider, and a slow mirror
+// (hd-4/Lyra's deterministic ~5-8s getSources delay) must not be paid for
+// when an earlier mirror already succeeded. The per-mirror deadline bounds a
+// hung mirror; the caller's collector budget bounds the whole call.
 func (p *NovuscloudProvider) FindEpisodeSource(ctx context.Context, anilistID string, episode int, lang string) (*SourceResult, error) {
 	id, err := strconv.Atoi(strings.TrimSpace(anilistID))
 	if err != nil || id <= 0 {
@@ -173,28 +191,40 @@ func (p *NovuscloudProvider) FindEpisodeSource(ctx context.Context, anilistID st
 		return nil, nil
 	}
 
-	// Per-mirror timeout so a slow or blocked mirror doesn't drag down the
-	// whole fan-out. 8s is enough for embed + API + probe.
-	started := time.Now()
-	mirrorCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-
-	sr, err := p.resolveMirror(mirrorCtx, id, episode, lang)
-	// Hang classification: a resolve that ran to the mirror deadline (or
-	// any deadline-exceeded error) is a network hang; fast 404s and parse
-	// failures are the server ANSWERING (healthy network, missing content).
-	if sick := err != nil && (time.Since(started) >= novusOutageProbeMin || errors.Is(err, context.DeadlineExceeded)); sick {
-		p.noteOutageHealth(false)
-	} else {
-		p.noteOutageHealth(true)
+	for _, mirror := range novuscloudResolveOrder {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// Per-mirror timeout so a slow or blocked mirror doesn't drag down
+		// the whole resolve. 3s is enough for embed + API + probe on a
+		// healthy mirror; a mirror that needs longer is the known-slow one.
+		started := time.Now()
+		mirrorCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		sr, err := p.resolveMirror(mirrorCtx, id, episode, lang, mirror)
+		// Hang classification: a resolve that ran to the mirror deadline (or
+		// any deadline-exceeded error) is a network hang; fast 404s and parse
+		// failures are the server ANSWERING (healthy network, missing content).
+		if sick := err != nil && (time.Since(started) >= novusOutageProbeMin || errors.Is(err, context.DeadlineExceeded)); sick {
+			p.noteOutageHealth(false)
+		} else {
+			p.noteOutageHealth(true)
+		}
+		if err != nil {
+			// A slow/hung mirror is skipped, not fatal: the next mirror may
+			// answer. Only a parent cancellation ends the loop.
+			if ctx.Err() != nil {
+				cancel()
+				return nil, ctx.Err()
+			}
+			cancel()
+			continue
+		}
+		cancel()
+		if sr != nil && len(sr.Sources) > 0 {
+			return sr, nil
+		}
 	}
-	if err != nil {
-		return nil, err
-	}
-	if sr == nil || len(sr.Sources) == 0 {
-		return nil, nil
-	}
-	return sr, nil
+	return nil, nil
 }
 
 // pausedOutage reports whether the network path is inside a pause window.
@@ -227,16 +257,20 @@ func (p *NovuscloudProvider) noteOutageHealth(healthy bool) {
 		Dur("pause", d).Msg("novuscloud: mirror hung, outage pause opened")
 }
 
-// resolveMirror fetches the embed page, extracts the getSources token, calls
-// the API, and probes every returned source URL.
-func (p *NovuscloudProvider) resolveMirror(ctx context.Context, id int, episode int, lang string) (*SourceResult, error) {
-	key := novuscloudResolveKey{showID: strconv.Itoa(id), episode: episode, mirror: p.mirror, lang: lang}
+// resolveMirror fetches the embed page for the given mirror, extracts the
+// getSources token, calls the API, and probes every returned source URL.
+func (p *NovuscloudProvider) resolveMirror(ctx context.Context, id int, episode int, lang string, mirror string) (*SourceResult, error) {
+	server := novuscloudServerNames[mirror]
+	if server == "" {
+		server = "Nova"
+	}
+	key := novuscloudResolveKey{showID: strconv.Itoa(id), episode: episode, mirror: mirror, lang: lang}
 	if cached := p.loadResolved(key); cached != nil {
 		return cached, nil
 	}
 
 	// Step 1: fetch the embed page to extract the getSources token.
-	embedURL := fmt.Sprintf("%s/embed/%s/ani/%d/%d/%s?k=1", p.site, p.mirror, id, episode, lang)
+	embedURL := fmt.Sprintf("%s/embed/%s/ani/%d/%d/%s?k=1", p.site, mirror, id, episode, lang)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, embedURL, nil)
 	if err != nil {
 		return nil, err
@@ -250,7 +284,7 @@ func (p *NovuscloudProvider) resolveMirror(ctx context.Context, id int, episode 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("novuscloud: embed HTTP %d (%s)", resp.StatusCode, p.server)
+		return nil, fmt.Errorf("novuscloud: embed HTTP %d (%s)", resp.StatusCode, server)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
@@ -262,7 +296,7 @@ func (p *NovuscloudProvider) resolveMirror(ctx context.Context, id int, episode 
 	re := regexp.MustCompile(`sourcesUrl\s*=\s*'/stream/getSources\?t=([^']+)'`)
 	m := re.FindStringSubmatch(html)
 	if len(m) < 2 {
-		return nil, fmt.Errorf("novuscloud: no sourcesUrl token in embed page (%s)", p.server)
+		return nil, fmt.Errorf("novuscloud: no sourcesUrl token in embed page (%s)", server)
 	}
 	token := m[1]
 
@@ -282,7 +316,7 @@ func (p *NovuscloudProvider) resolveMirror(ctx context.Context, id int, episode 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("novuscloud: getSources HTTP %d (%s)", resp.StatusCode, p.server)
+		return nil, fmt.Errorf("novuscloud: getSources HTTP %d (%s)", resp.StatusCode, server)
 	}
 	rb, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
@@ -328,7 +362,7 @@ func (p *NovuscloudProvider) resolveMirror(ctx context.Context, id int, episode 
 			ok = probeMediaFileLenient(ctx, p.client, u, p.site+"/", browserUA)
 		}
 		if !ok {
-			p.log.Info().Str("url", u).Str("mirror", p.server).Msg("novuscloud: source blocked from this egress, dropping")
+			p.log.Info().Str("url", u).Str("mirror", server).Msg("novuscloud: source blocked from this egress, dropping")
 			continue
 		}
 		p.learnURLHost(u)
@@ -338,7 +372,7 @@ func (p *NovuscloudProvider) resolveMirror(ctx context.Context, id int, episode 
 			Quality:      "auto",
 			Verification: "proxy",
 		})
-		sr.ServerNames = append(sr.ServerNames, p.server)
+		sr.ServerNames = append(sr.ServerNames, server)
 	}
 
 	// Collect subtitle tracks from the API response. Caption tracks (kind
@@ -356,7 +390,7 @@ func (p *NovuscloudProvider) resolveMirror(ctx context.Context, id int, episode 
 		// Probe the subtitle track (VTT) before attaching. VTT files are
 		// plain text, not binary media, so they need their own probe.
 		if !probeSubtitleLenient(ctx, p.client, subURL, p.site+"/", browserUA) {
-			p.log.Info().Str("url", subURL).Str("mirror", p.server).Msg("novuscloud: subtitle blocked from this egress, dropping")
+			p.log.Info().Str("url", subURL).Str("mirror", server).Msg("novuscloud: subtitle blocked from this egress, dropping")
 			continue
 		}
 		p.learnURLHost(subURL)
