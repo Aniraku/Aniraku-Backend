@@ -532,8 +532,6 @@ func (m *Manager) getSourcesForProviderWithSlug(ctx context.Context, episode int
 			})
 		}
 		candidates = append(candidates, func() (*core.StreamResult, error) {
-			return m.tryNiN(ctx, animeID, episode, lang, quality)
-		}, func() (*core.StreamResult, error) {
 			return m.tryZenbu(ctx, animeID, episode, lang, quality)
 		}, func() (*core.StreamResult, error) {
 			return m.tryNovuscloud(ctx, animeID, episode, lang, quality)
@@ -568,13 +566,10 @@ func containsHentai(genres []string) bool {
 	return false
 }
 
-// collectorBudget: wall-clock ceiling for every fan-out collector (each
-// provider plus the downloads fetch). Raised 4s -> 6s (2026-12-01): the new
-// VPS egress is slower to the Cloudflare-fronted catalogs (animegg's search
-// alone measured 3.2s), so the old 4s ceiling cut off AnimeGG/Novuscloud
-// before their search+embed+probe chain could finish. The fan-out lifetime
-// (15s) still bounds the request; only a hanging provider pays the extra 2s.
-var collectorBudget = 6 * time.Second
+// collectorBudget: wall-clock ceiling for every fan-out collector. 4s
+// (2026-12-03): with AnimeGG and Supaplay removed, the slowest useful
+// collector (Novuscloud) finishes in ~2.7s; 6s only added tail latency.
+var collectorBudget = 4 * time.Second
 
 const serverFanOutLifetime = 15 * time.Second
 
@@ -694,7 +689,7 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 		{"anikoto", &akServers, m.collectAnikotoServers, !hentai},
 		{"animex", &axServers, m.collectAnimeXServers, !hentai},
 		{"zoko", &zkServers, m.collectZokoServers, !zokoPaused},
-		{"supaplay", &nnServers, m.collectNiNServers, !hentai},
+		{"supaplay", &nnServers, m.collectNiNServers, false}, // disabled (2026-12-03): 6s hangs, returns 0 sources; was the tail on /servers
 		{"kaa", &kaServers, m.collectKaaServers, !hentai},
 		{"animegg", &agServers, m.collectAnimeGGServers, animeggEnabled && !hentai},
 		// {"aniwaves", &awServers, m.collectAniWavesServers, !hentai}, // disabled (2026-11-05, operator): its edges hang to the collector budget (12s stalls, breaker strikes 6-9) and the operator dropped it from the lineup
