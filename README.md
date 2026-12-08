@@ -8,8 +8,9 @@ Go service layer for the Aniraku web and Android clients.
 &nbsp; · &nbsp;
 <a href="https://github.com/Aniraku/Aniraku-App">Android client</a>
 &nbsp; · &nbsp;
-<a href="CONTRIBUTING.md">Contribute</a>
+<a href="https://discord.gg/kFajq9R9Ft">Discord</a>
 &nbsp; · &nbsp;
+<a href="CONTRIBUTING.md">Contribute</a>
 <a href="LICENSE">License</a>
 
 </div>
