@@ -67,13 +67,14 @@ const (
 	watchPageSize  = 1000
 	watchIDChunk   = 400
 	exportWriteCap = 60 // max provider writes per export (bounds request time)
-	// exportTimeBudget hard-stops an export's write loop so the JSON
-	// response is always on its way well before nginx's 180s
-	// proxy_read_timeout, the write deadline is lifted for these routes
-	// (see liftExportWriteDeadline), so the loop is the only thing still
-	// bounding the request. Past the budget the handler responds with
-	// limited=true and the client re-runs to continue where it left off.
-	exportTimeBudget   = 150 * time.Second
+	// exportTimeBudget hard-stops an export's write loop so the JSON response
+	// is always on its way well before Cloudflare's 100s proxied-request
+	// ceiling (api.aniraku.tech sits behind Cloudflare). The old 150s budget
+	// could outlive the edge timeout, producing an HTML 524 with no CORS
+	// headers; the browser then reported a generic "Export failed". Past the
+	// budget the handler responds with limited=true and the client re-runs to
+	// continue where it left off.
+	exportTimeBudget   = 45 * time.Second
 	fullEpisodeSeconds = 1440 // synthetic progress/duration for imported eps (24 min)
 	// AniList now enforces 30 req/min per token/IP. Exports stay at 10
 	// requests/min (one request every 6s, 3x headroom under the ceiling)
