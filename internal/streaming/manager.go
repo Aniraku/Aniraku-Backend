@@ -573,14 +573,20 @@ var collectorBudget = 4 * time.Second
 
 // collectorSoftBudget: the fan-out barrier stops waiting at this point
 // (instead of the hard collectorBudget) once the priority trio
-// (AniPM/Kaa/FlixCloud) has reported with servers. The tail past 3s in
-// practice is almost always a blackholed upstream (zenbu regularly burns
-// the full 4s returning nothing), so waiting for it only adds latency to
-// cold /servers responses. Partial rounds are NOT stored as stable
-// snapshots (the stability layer already gives kaa/zenbu-less lists a 5s
-// TTL); collectors still finishing in the background update their
-// provider last-good snapshots as usual.
+// (AniPM/Kaa/FlixCloud) has reported with servers, so the first cold
+// response lands fast. The outstanding collectors are NOT cancelled:
+// they finish in the background (per-collector 4s budgets still apply)
+// and a finisher goroutine merges their results into the stability
+// snapshot, so the next request serves the complete list -- no provider
+// is lost, it is only deferred past the first response.
 var collectorSoftBudget = 3 * time.Second
+
+// collectorFanOutResult is one collector's report to the fan-out barrier
+// (and, after an early exit, to the background finisher).
+type collectorFanOutResult struct {
+	name    string
+	servers []core.Server
+}
 
 const serverFanOutLifetime = 15 * time.Second
 
@@ -656,11 +662,14 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 		stability.finishFlight(flightKey, flight, result)
 	}()
 
-	var akServers, axServers, zkServers, fcServers, nnServers, kaServers, agServers, awServers, mvServers, zbServers, nvServers, avServers, axoServers, pmServers []core.Server
-	// fanCtx cancels the collectors still outstanding when the barrier
-	// exits early (soft/hard budget); completed collectors are unaffected.
-	fanCtx, fanCancel := context.WithCancel(ctx)
-	defer fanCancel()
+	// detachCtx survives this request returning, so collectors that
+	// outlive an early barrier exit keep running (their per-collector
+	// budgets still apply) and the background finisher can merge their
+	// results into the snapshot. fanCtx (its child) is cancelled by
+	// whoever owns the fan-out at that point: the barrier on the
+	// all-reported path, the finisher otherwise. Neither is deferred.
+	detachCtx, detachCancel := context.WithDeadline(context.WithoutCancel(ctx), managerDeadline)
+	fanCtx, fanCancel := context.WithCancel(detachCtx)
 
 	fanStart := time.Now()
 	var dmu sync.Mutex
@@ -699,36 +708,29 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 	entries := []fanOutEntry{
 		// FlixCloud first (2026-11-20, operator): the main server — its
 		// Yokan/Monaka/Mikan slots lead both the server list and playback.
-		{"flixcloud", &fcServers, m.collectFlixServers, true},
-		{"anikoto", &akServers, m.collectAnikotoServers, !hentai},
-		{"animex", &axServers, m.collectAnimeXServers, !hentai},
-		{"zoko", &zkServers, m.collectZokoServers, !zokoPaused},
-		{"supaplay", &nnServers, m.collectNiNServers, false}, // disabled (2026-12-03): 6s hangs, returns 0 sources; was the tail on /servers
-		{"kaa", &kaServers, m.collectKaaServers, !hentai},
-		{"animegg", &agServers, m.collectAnimeGGServers, animeggEnabled && !hentai},
-		// {"aniwaves", &awServers, m.collectAniWavesServers, !hentai}, // disabled (2026-11-05, operator): its edges hang to the collector budget (12s stalls, breaker strikes 6-9) and the operator dropped it from the lineup
+		{"flixcloud", nil, m.collectFlixServers, true},
+		{"anikoto", nil, m.collectAnikotoServers, !hentai},
+		{"animex", nil, m.collectAnimeXServers, !hentai},
+		{"zoko", nil, m.collectZokoServers, !zokoPaused},
+		{"supaplay", nil, m.collectNiNServers, false}, // disabled (2026-12-03): 6s hangs, returns 0 sources; was the tail on /servers
+		{"kaa", nil, m.collectKaaServers, !hentai},
+		{"animegg", nil, m.collectAnimeGGServers, animeggEnabled && !hentai},
+		// {"aniwaves", nil, m.collectAniWavesServers, !hentai}, // disabled (2026-11-05, operator): its edges hang to the collector budget (12s stalls, breaker strikes 6-9) and the operator dropped it from the lineup
 
-		{"megavid", &mvServers, m.collectMegaVidServers, !hentai},
-		{"zenbu", &zbServers, m.collectZenbuServers, !hentai},
+		{"megavid", nil, m.collectMegaVidServers, !hentai},
+		{"zenbu", nil, m.collectZenbuServers, !hentai},
 		// mkissa removed (2026-11-21, operator): deleted from the lineup.
-		{"novuscloud", &nvServers, m.collectNovuscloudServers, !hentai},
-		{"anv", &avServers, m.collectAnvServers, !hentai},
-		{"anixo", &axoServers, m.collectAnixoServers, !hentai},
-		{"anipm", &pmServers, m.collectAniPMServers, !hentai},
+		{"novuscloud", nil, m.collectNovuscloudServers, !hentai},
+		{"anv", nil, m.collectAnvServers, !hentai},
+		{"anixo", nil, m.collectAnixoServers, !hentai},
+		{"anipm", nil, m.collectAniPMServers, !hentai},
 	}
-	// Collectors report through a buffered results channel; only this
-	// goroutine writes the destination slots, so the barrier can stop
-	// waiting (soft/hard budget) without data races against collectors
-	// still finishing in the background.
-	type collectorResult struct {
-		name    string
-		servers []core.Server
-	}
-	results := make(chan collectorResult, len(entries))
-	dstByName := make(map[string]*[]core.Server, len(entries))
+	// Collectors report through a buffered results channel; only the
+	// barrier (or its background finisher) writes result slots, so an
+	// early exit cannot race collectors still finishing.
+	results := make(chan collectorFanOutResult, len(entries))
 	enabledCount := 0
 	for _, e := range entries {
-		dstByName[e.name] = e.dst
 		if !e.enabled {
 			continue
 		}
@@ -738,7 +740,7 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 				return e.fn(cctx, anilistID, episode, lang)
 			})
 			if e.name == "megavid" {
-				results <- collectorResult{e.name, fresh}
+				results <- collectorFanOutResult{e.name, fresh}
 				return
 			}
 			stable, reused := stability.stabilizeProvider(providerRequestKey{
@@ -750,7 +752,7 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 				providerFallbacks++
 				dmu.Unlock()
 			}
-			results <- collectorResult{e.name, stable}
+			results <- collectorFanOutResult{e.name, stable}
 		}(e)
 	}
 
@@ -759,21 +761,20 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 	// the hard budget unconditionally (a collector ignoring its context
 	// can no longer pin the response past collectorBudget).
 	reported := make(map[string]bool, enabledCount)
+	collected := make(map[string][]core.Server, enabledCount)
 	collectedServers := 0
+	partial := false
 	if enabledCount > 0 {
 		softTimer := time.NewTimer(collectorSoftBudget)
 		hardTimer := time.NewTimer(collectorBudget)
 		softCh := softTimer.C
-		partial := false
 	barrier:
 		for len(reported) < enabledCount {
 			select {
 			case r := <-results:
 				reported[r.name] = true
+				collected[r.name] = r.servers
 				collectedServers += len(r.servers)
-				if dst := dstByName[r.name]; dst != nil {
-					*dst = r.servers
-				}
 			case <-softCh:
 				softCh = nil
 				if reported["anipm"] && reported["kaa"] && reported["flixcloud"] && collectedServers > 0 {
@@ -787,9 +788,22 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 		}
 		softTimer.Stop()
 		hardTimer.Stop()
-		if partial {
-			fanCancel()
+	}
+	if partial {
+		// First response ships what has reported; the stragglers keep
+		// running (detached) and the finisher merges them into the
+		// stability snapshot for the next request. Ownership of the
+		// fan-out contexts moves to the finisher; this goroutine works
+		// on deep-cloned pools so subtitle disambiguation cannot race it.
+		snapshot := make(map[string][]core.Server, len(collected))
+		for name, pool := range collected {
+			snapshot[name] = cloneServers(pool)
 		}
+		go m.finishPartialFanOut(detachCtx, detachCancel, fanCancel, cacheKey, hentai, anilistID, episode, lang, collected, results, enabledCount-len(reported))
+		collected = snapshot
+	} else {
+		fanCancel()
+		detachCancel()
 	}
 
 	// Merged downloads for Zoko: Zoko's own link plus the already-fetched
@@ -799,42 +813,10 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 	// case, akServers was fetched in parallel above. The whole Anikoto
 	// merge is skipped for hentai titles: it would send them to a gated
 	// provider.
-	zkServers = mergeZokoDownloads(ctx, m, zkServers, akServers, anilistID, episode, lang, hentai)
-	nnServers = mergeNiNSubtitles(nnServers, akServers, axServers, zkServers, lang)
-	mvServers = m.verifyMegaVidLang(ctx, mvServers, akServers, anilistID, episode, lang,
-		len(axServers)+len(zkServers)+len(fcServers)+len(nnServers)+len(kaServers)+
-			len(agServers)+len(awServers)+len(akServers)+
-			len(zbServers)+len(nvServers) > 0)
-	var mvReused bool
-	mvServers, mvReused = stability.stabilizeProvider(providerRequestKey{
-		serverRequestKey: cacheKey,
-		provider:         "megavid",
-	}, mvServers, true, time.Now())
+	allServers, mvReused := m.finishServerFanOut(ctx, cacheKey, hentai, anilistID, episode, lang, stability, collected)
 	if mvReused {
 		providerFallbacks++
 	}
-
-	// Provider merge order is fixed (2026-11-24, operator): AniPM, Kaa,
-	// FlixCloud, MegaPlay, AnV, AnimeX, then the remaining providers in
-	// their existing order. serverVerdictRank below applies the same
-	// priority as the primary sort key, so this order is what the player
-	// sees even when verdicts differ.
-	allServers := pmServers
-	for _, pool := range [][]core.Server{kaServers, fcServers, mvServers, avServers, axServers, akServers, zkServers, nnServers, agServers, awServers, zbServers, nvServers, axoServers} {
-		allServers = append(allServers, pool...)
-	}
-	// AnimeDL external download links removed (2026-11-20, operator).
-	// Same-language subtitle tracks get distinguishable lang codes before
-	// the list ships ("en", "en (Full Subtitles ...)"); applied here so
-	// every provider benefits, not just anipm.
-	for i := range allServers {
-		for j := range allServers[i].Sources {
-			allServers[i].Sources[j].Subtitles = disambiguateSubtitleLangs(allServers[i].Sources[j].Subtitles)
-		}
-	}
-	sort.SliceStable(allServers, func(i, j int) bool {
-		return serverVerdictRank(allServers[i]) > serverVerdictRank(allServers[j])
-	})
 	if len(allServers) > 0 && ctx.Err() == nil {
 		allServers = stability.storeList(cacheKey, allServers, time.Now())
 	}
@@ -856,6 +838,74 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 
 	result = allServers
 	return result
+}
+
+// finishServerFanOut merges per-provider pools into the ranked server
+// list (downloads merges, MegaVid language verification, fixed provider
+// order, subtitle disambiguation, verdict sort). It does not store the
+// snapshot; callers do (the immediate path under the request context,
+// the background finisher under its detached context).
+func (m *Manager) finishServerFanOut(ctx context.Context, cacheKey serverRequestKey, hentai bool, anilistID string, episode int, lang string, stability *serverStabilityCache, pools map[string][]core.Server) ([]core.Server, bool) {
+	zkServers := mergeZokoDownloads(ctx, m, pools["zoko"], pools["anikoto"], anilistID, episode, lang, hentai)
+	nnServers := mergeNiNSubtitles(pools["supaplay"], pools["anikoto"], pools["animex"], zkServers, lang)
+	mvServers := m.verifyMegaVidLang(ctx, pools["megavid"], pools["anikoto"], anilistID, episode, lang,
+		len(pools["animex"])+len(pools["zoko"])+len(pools["flixcloud"])+len(pools["supaplay"])+len(pools["kaa"])+
+			len(pools["animegg"])+len(pools["aniwaves"])+len(pools["anikoto"])+
+			len(pools["zenbu"])+len(pools["novuscloud"]) > 0)
+	mvServers, mvReused := stability.stabilizeProvider(providerRequestKey{
+		serverRequestKey: cacheKey,
+		provider:         "megavid",
+	}, mvServers, true, time.Now())
+
+	// Provider merge order is fixed (2026-11-24, operator): AniPM, Kaa,
+	// FlixCloud, MegaPlay, AnV, AnimeX, then the remaining providers in
+	// their existing order. serverVerdictRank below applies the same
+	// priority as the primary sort key, so this order is what the player
+	// sees even when verdicts differ.
+	allServers := pools["anipm"]
+	for _, pool := range [][]core.Server{pools["kaa"], pools["flixcloud"], mvServers, pools["anv"], pools["animex"], pools["anikoto"], zkServers, nnServers, pools["animegg"], pools["aniwaves"], pools["zenbu"], pools["novuscloud"], pools["anixo"]} {
+		allServers = append(allServers, pool...)
+	}
+	// Same-language subtitle tracks get distinguishable lang codes before
+	// the list ships ("en", "en (Full Subtitles ...)"); applied here so
+	// every provider benefits, not just anipm.
+	for i := range allServers {
+		for j := range allServers[i].Sources {
+			allServers[i].Sources[j].Subtitles = disambiguateSubtitleLangs(allServers[i].Sources[j].Subtitles)
+		}
+	}
+	sort.SliceStable(allServers, func(i, j int) bool {
+		return serverVerdictRank(allServers[i]) > serverVerdictRank(allServers[j])
+	})
+	return allServers, mvReused
+}
+
+// finishPartialFanOut owns the fan-out after an early barrier exit: it
+// collects the outstanding collectors' results (they were NOT cancelled,
+// so slow-but-useful providers still land), merges the complete set and
+// stores it as the stability snapshot for the next request. Cancels the
+// fan-out contexts when done or when the detached deadline passes.
+func (m *Manager) finishPartialFanOut(ctx context.Context, detachCancel, fanCancel context.CancelFunc, cacheKey serverRequestKey, hentai bool, anilistID string, episode int, lang string, pools map[string][]core.Server, results <-chan collectorFanOutResult, remaining int) {
+	defer fanCancel()
+	defer detachCancel()
+	for remaining > 0 {
+		select {
+		case r := <-results:
+			pools[r.name] = r.servers
+			remaining--
+		case <-ctx.Done():
+			return
+		}
+	}
+	stability := m.stability()
+	merged, _ := m.finishServerFanOut(ctx, cacheKey, hentai, anilistID, episode, lang, stability, pools)
+	if len(merged) > 0 && ctx.Err() == nil {
+		stability.storeList(cacheKey, merged, time.Now())
+	}
+	m.log.Info().
+		Str("anilistId", anilistID).Int("episode", episode).Str("lang", lang).
+		Int("servers", len(merged)).
+		Msg("servers: background fan-out complete, snapshot updated")
 }
 
 // cuteServerNames maps the internal display names onto the sweets theme
