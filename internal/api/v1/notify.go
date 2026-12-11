@@ -255,6 +255,14 @@ type airingMedia struct {
 		Romaji        string `json:"romaji"`
 		UserPreferred string `json:"userPreferred"`
 	} `json:"title"`
+	AiringSchedule struct {
+		Edges []struct {
+			Node struct {
+				Episode  int `json:"episode"`
+				AiringAt int `json:"airingAt"`
+			} `json:"node"`
+		} `json:"edges"`
+	} `json:"airingSchedule"`
 }
 
 func (h *Handlers) anilistAiringMedia(ctx context.Context, animeID int) (airingMedia, error) {
@@ -264,7 +272,7 @@ func (h *Handlers) anilistAiringMedia(ctx context.Context, animeID int) (airingM
 	// airingSchedule was tried and dropped: the self-hosted mirror ignores
 	// the sort argument and always pages ascending from episode 1, so the
 	// most recent airing is unreachable through it.
-	query := `query ($id: Int) { Media(id: $id, type: ANIME) { status episodes nextAiringEpisode { episode airingAt } title { english romaji userPreferred } } }`
+	query := `query ($id: Int) { Media(id: $id, type: ANIME) { status episodes nextAiringEpisode { episode airingAt } title { english romaji userPreferred } airingSchedule(perPage: 50) { edges { node { episode airingAt } } } } }`
 	raw, err := h.anilistClient.do(ctx, query, map[string]any{"id": animeID})
 	if err != nil {
 		return airingMedia{}, err
@@ -592,6 +600,33 @@ func (h *Handlers) refreshOneAiring(ctx context.Context, st *notifierState) {
 					Time("airedAt", entry.lastSeenAt).
 					Msg("source notifier: aired episode detected, probe scheduled")
 			}
+		}
+	}
+	// Catch-up: latest already-aired episode from the schedule edges.
+	// Covers restarts/first observations that straddle an airtime --
+	// the transition detector needs a prior observation, and the
+	// upcoming-check adder only sees future episodes. addCheck dedups
+	// existing checks and drops airtimes older than the window.
+	latestEp, latestAt := 0, time.Time{}
+	for _, e := range media.AiringSchedule.Edges {
+		if e.Node.Episode <= 0 || e.Node.AiringAt <= 0 {
+			continue
+		}
+		at := time.Unix(int64(e.Node.AiringAt), 0)
+		if at.After(now) {
+			continue
+		}
+		if at.After(latestAt) {
+			latestEp, latestAt = e.Node.Episode, at
+		}
+	}
+	if latestEp > 0 {
+		before := len(entry.checks)
+		addCheck(latestEp, latestAt)
+		if len(entry.checks) > before {
+			h.log.Info().Int("animeId", target).Int("episode", latestEp).
+				Time("airedAt", latestAt).
+				Msg("source notifier: aired episode catch-up check scheduled")
 		}
 	}
 	entry.lastSeenNext = next
