@@ -74,7 +74,22 @@ const (
 	// headers; the browser then reported a generic "Export failed". Past the
 	// budget the handler responds with limited=true and the client re-runs to
 	// continue where it left off.
-	exportTimeBudget   = 45 * time.Second
+	exportTimeBudget = 45 * time.Second
+	// exportPrefetchBudget bounds the parallel pre-write fetches (id
+	// mapping/meta, watch history, scores, remote list state). Before this,
+	// the sequential pre-fetch ran unbounded outside the write budget: a
+	// slow MAL list paging or watch-history scan ate the whole 45s, the
+	// write loop exited with exported=0/limited=true, and the client's
+	// re-run repeated the identical pre-fetch forever. Optional fetches
+	// that miss the deadline degrade to their existing fallbacks (partial
+	// remote state, watch flags).
+	exportPrefetchBudget = 15 * time.Second
+	// malRemoteCacheTTL bounds reuse of a fetched MAL remote-list snapshot
+	// across the client's chunked re-runs (same title set every chunk).
+	// Successful writes update the cached entry in place, so later chunks
+	// diff against our own writes without re-paging the whole MAL list.
+	malRemoteCacheTTL  = 60 * time.Second
+	viewerIDCacheTTL   = 30 * time.Minute
 	fullEpisodeSeconds = 1440 // synthetic progress/duration for imported eps (24 min)
 	// AniList now enforces 30 req/min per token/IP. Exports stay at 10
 	// requests/min (one request every 6s, 3x headroom under the ceiling)
@@ -281,74 +296,133 @@ type animeWatchProgress struct {
 
 // fetchMediaMeta resolves AniList IDs to title + cover image + episode
 // total in batched GraphQL round trips so imported rows render properly
-// in the UI and completion can be derived from the episode total.
+// in the UI and completion can be derived from the episode total. Batches
+// run in parallel: at the 150-title export cap this is 3 chunks instead of
+// 3 sequential round trips.
 func (h *Handlers) fetchMediaMeta(ctx context.Context, anilistIDs []int) (map[int]mediaMeta, error) {
+	meta, _, err := h.fetchMediaMetaAndMALIDs(ctx, anilistIDs)
+	return meta, err
+}
+
+// fetchMediaMetaAndMALIDs fetches, in ONE parallel-batched Page query per
+// 50 titles, both the media meta fetchMediaMeta returns and the
+// AniList→MAL ID mapping resolveAniListIDsToMAL used to fetch separately.
+// ExportMAL previously paid for both (6 sequential round trips at cap);
+// the merged fetch pays 3 parallel ones and, via anilistClient's 5-minute
+// response cache, near-zero on the client's chunked re-runs.
+func (h *Handlers) fetchMediaMetaAndMALIDs(ctx context.Context, anilistIDs []int) (map[int]mediaMeta, map[int]int, error) {
 	meta := make(map[int]mediaMeta, len(anilistIDs))
+	mapped := make(map[int]int, len(anilistIDs))
+	if len(anilistIDs) == 0 {
+		return meta, mapped, nil
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type batchResult struct {
+		meta map[int]mediaMeta
+		mal  map[int]int
+		err  error
+	}
+	ch := make(chan batchResult, len(anilistIDs)/50+1)
+	launched := 0
 	for start := 0; start < len(anilistIDs); start += 50 {
 		end := start + 50
 		if end > len(anilistIDs) {
 			end = len(anilistIDs)
 		}
-		query := `query ($ids: [Int]) {
-			Page(perPage: 50) {
-				media(id_in: $ids, type: ANIME) {
-					id
-					episodes
-					status
-					title { romaji english }
-					coverImage { medium }
+		launched++
+		go func(ids []int) {
+			query := `query ($ids: [Int]) {
+				Page(perPage: 50) {
+					media(id_in: $ids, type: ANIME) {
+						id
+						idMal
+						episodes
+						status
+						title { romaji english }
+						coverImage { medium }
+					}
+				}
+			}`
+			raw, err := h.anilistClient.do(ctx, query, map[string]any{"ids": ids})
+			if err != nil {
+				ch <- batchResult{err: err}
+				return
+			}
+			var out struct {
+				Data struct {
+					Page struct {
+						Media []struct {
+							ID       int    `json:"id"`
+							IDMal    int    `json:"idMal"`
+							Episodes *int   `json:"episodes"`
+							Status   string `json:"status"`
+							Title    struct {
+								Romaji  string `json:"romaji"`
+								English string `json:"english"`
+							} `json:"title"`
+							CoverImage struct {
+								Medium string `json:"medium"`
+							} `json:"coverImage"`
+						} `json:"media"`
+					} `json:"Page"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(raw, &out); err != nil {
+				ch <- batchResult{err: err}
+				return
+			}
+			bm := make(map[int]mediaMeta, len(out.Data.Page.Media))
+			bmal := make(map[int]int, len(out.Data.Page.Media))
+			for _, m := range out.Data.Page.Media {
+				if m.ID <= 0 {
+					continue
+				}
+				title := m.Title.English
+				if title == "" {
+					title = m.Title.Romaji
+				}
+				if title == "" {
+					title = fmt.Sprintf("Anime %d", m.ID)
+				}
+				total := 0
+				if m.Episodes != nil && *m.Episodes > 0 {
+					total = *m.Episodes
+				}
+				bm[m.ID] = mediaMeta{
+					title:    title,
+					image:    m.CoverImage.Medium,
+					episodes: total,
+					finished: strings.EqualFold(m.Status, "FINISHED"),
+				}
+				if m.IDMal > 0 {
+					bmal[m.ID] = m.IDMal
 				}
 			}
-		}`
-		raw, err := h.anilistClient.do(ctx, query, map[string]any{"ids": anilistIDs[start:end]})
-		if err != nil {
-			return nil, err
+			ch <- batchResult{meta: bm, mal: bmal}
+		}(anilistIDs[start:end])
+	}
+	var firstErr error
+	for i := 0; i < launched; i++ {
+		r := <-ch
+		if r.err != nil {
+			if firstErr == nil {
+				firstErr = r.err
+				cancel()
+			}
+			continue
 		}
-		var out struct {
-			Data struct {
-				Page struct {
-					Media []struct {
-						ID       int    `json:"id"`
-						Episodes *int   `json:"episodes"`
-						Status   string `json:"status"`
-						Title    struct {
-							Romaji  string `json:"romaji"`
-							English string `json:"english"`
-						} `json:"title"`
-						CoverImage struct {
-							Medium string `json:"medium"`
-						} `json:"coverImage"`
-					} `json:"media"`
-				} `json:"Page"`
-			} `json:"data"`
+		for id, m := range r.meta {
+			meta[id] = m
 		}
-		if err := json.Unmarshal(raw, &out); err != nil {
-			return nil, err
-		}
-		for _, m := range out.Data.Page.Media {
-			if m.ID <= 0 {
-				continue
-			}
-			title := m.Title.English
-			if title == "" {
-				title = m.Title.Romaji
-			}
-			if title == "" {
-				title = fmt.Sprintf("Anime %d", m.ID)
-			}
-			total := 0
-			if m.Episodes != nil && *m.Episodes > 0 {
-				total = *m.Episodes
-			}
-			meta[m.ID] = mediaMeta{
-				title:    title,
-				image:    m.CoverImage.Medium,
-				episodes: total,
-				finished: strings.EqualFold(m.Status, "FINISHED"),
-			}
+		for id, mid := range r.mal {
+			mapped[id] = mid
 		}
 	}
-	return meta, nil
+	if firstErr != nil {
+		return nil, nil, firstErr
+	}
+	return meta, mapped, nil
 }
 
 // insertBookmarks upserts bookmark rows with their canonical list status
@@ -1644,6 +1718,14 @@ func parseAniListBulkResult(raw []byte, aliases int) (ok []bool, firstErr string
 // ExportMAL pushes Aniraku favorites into the user's connected MyAnimeList
 // library, writing progress (num_watched_episodes), status
 // (watching/completed) and score in a single per-title write.
+//
+// Prefetch (ID mapping + episode totals, watch history, scores, bookmark
+// statuses, remote MAL state) runs in parallel under exportPrefetchBudget;
+// the previous sequential, unbounded pre-fetch could consume the whole
+// exportTimeBudget before the first write, so every chunk returned
+// exported=0/limited=true and the client's re-run repeated the same
+// pre-fetch forever. The write loop paces and caps actual writes only:
+// exact-match skips are free.
 func (h *Handlers) ExportMAL(w http.ResponseWriter, r *http.Request) {
 	liftExportWriteDeadline(w)
 	start := time.Now()
@@ -1671,68 +1753,99 @@ func (h *Handlers) ExportMAL(w http.ResponseWriter, r *http.Request) {
 		anilistIDs = anilistIDs[:importExportCap]
 	}
 
-	// AniList IDs → MAL IDs (batched, single GraphQL round trip each).
-	malIDs, err := h.resolveAniListIDsToMAL(r.Context(), anilistIDs)
-	if err != nil {
-		h.log.Warn().Err(err).Msg("mal export: id mapping failed")
+	prefetchCtx, prefetchCancel := context.WithTimeout(r.Context(), exportPrefetchBudget)
+	defer prefetchCancel()
+
+	// AniList IDs → MAL IDs + episode totals in one parallel-batched fetch.
+	totals, malIDs, merr := h.fetchMediaMetaAndMALIDs(prefetchCtx, anilistIDs)
+	if merr != nil {
+		h.log.Warn().Err(merr).Msg("mal export: id mapping failed")
 		h.respondError(w, http.StatusBadGateway, "could not map your favorites to MAL IDs")
 		return
 	}
+	needed := make(map[int]bool, len(malIDs))
+	for _, mid := range malIDs {
+		needed[mid] = true
+	}
 
-	// Remote state (fetchMALListState below) reads status + progress +
-	// score per title: exact-match skips and the never-regress progress
-	// guard keep MAL writes both minimal and safe.
-	bookmarkStatus, bookmarkTotals := h.loadUserBookmarkStatus(r.Context(), userID)
-	watchProgress, progressErr := h.fetchWatchProgress(r.Context(), userID, anilistIDs)
+	// Independent prefetches in parallel, all bounded by the prefetch
+	// deadline. Remote state reads status + progress + score per title:
+	// exact-match skips and the never-regress progress guard keep MAL
+	// writes both minimal and safe. A cached snapshot from an earlier
+	// chunk (same title set) is reused; writes update it in place.
+	var bookmarkStatus map[int]string
+	var bookmarkTotals map[int]int
+	var watchProgress map[int]animeWatchProgress
+	var progressErr error
+	var scores map[int]int
+	var scoresErr error
+	var remote map[int]malListState
+	var remoteEntry *malRemoteCacheEntry
+	var remoteFetchErr error
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		bookmarkStatus, bookmarkTotals = h.loadUserBookmarkStatus(prefetchCtx, userID)
+	}()
+	go func() {
+		defer wg.Done()
+		watchProgress, progressErr = h.fetchWatchProgress(prefetchCtx, userID, anilistIDs)
+	}()
+	go func() {
+		defer wg.Done()
+		scores, scoresErr = h.loadUserAnimeScores(prefetchCtx, userID, anilistIDs)
+	}()
+	go func() {
+		defer wg.Done()
+		if v, ok := malRemoteCache.Load(userID); ok {
+			e := v.(*malRemoteCacheEntry)
+			if e.usableFor(needed) {
+				remote = e.snapshot()
+				remoteEntry = e
+				return
+			}
+		}
+		fetched, complete, ferr := h.fetchMALListStateFor(prefetchCtx, token.AccessToken, needed)
+		remoteFetchErr = ferr
+		remote = fetched
+		stored := make(map[int]malListState, len(fetched))
+		for k, v := range fetched {
+			stored[k] = v
+		}
+		remoteEntry = &malRemoteCacheEntry{at: time.Now(), complete: complete, state: stored}
+		malRemoteCache.Store(userID, remoteEntry)
+	}()
+	wg.Wait()
 	if progressErr != nil {
 		h.log.Warn().Err(progressErr).Msg("mal export: watch history fetch failed, exporting without progress")
 		watchProgress = map[int]animeWatchProgress{}
 	}
-	scores, scoresErr := h.loadUserAnimeScores(r.Context(), userID, anilistIDs)
 	if scoresErr != nil {
 		h.log.Warn().Err(scoresErr).Msg("mal export: ratings fetch failed, exporting without scores")
 		scores = map[int]int{}
 	}
-	// Episode totals so "completed" means finished the whole series, not
-	// just the latest watched episode of an ongoing show.
-	totals := map[int]mediaMeta{}
-	if m, merr := h.fetchMediaMeta(r.Context(), anilistIDs); merr == nil {
-		totals = m
-	} else {
-		h.log.Warn().Err(merr).Msg("mal export: episode totals unavailable, using watch flags")
+	if bookmarkStatus == nil {
+		bookmarkStatus = map[int]string{}
 	}
-	// One paged read of the whole list: status + progress + score per
-	// title, so MAL gets the same exact-match diff and never-regress
-	// progress guard the AniList export already has.
-	remote, err := h.fetchMALListState(r.Context(), token.AccessToken)
-	if err != nil {
-		h.log.Warn().Err(err).Msg("mal export: remote list fetch failed, exporting all")
+	if bookmarkTotals == nil {
+		bookmarkTotals = map[int]int{}
+	}
+	if remote == nil {
+		remote = map[int]malListState{}
+	}
+	if remoteFetchErr != nil {
+		h.log.Warn().Err(remoteFetchErr).Msg("mal export: remote list fetch failed, exporting all")
 	}
 
-	exported, skipped, failed, scoresSent := 0, 0, 0, 0
+	exported, skipped, failed, scoresSent, writes := 0, 0, 0, 0, 0
 	exportedByStatus := map[string]int{}
 	limited := favoriteCount > importExportCap
-	processed := 0
+	rateLimited := false
 	for _, anilistID := range anilistIDs {
-		// Wall-clock budget (see exportTimeBudget): stop taking new
-		// writes in time to still deliver the JSON response.
-		if time.Since(start) >= exportTimeBudget {
-			limited = true
-			break
-		}
 		malID, ok := malIDs[anilistID]
 		if !ok {
 			continue
-		}
-		i := processed
-		processed++
-		if i > 0 && i%3 == 0 {
-			select {
-			case <-time.After(1100 * time.Millisecond):
-			case <-r.Context().Done():
-				h.respondError(w, http.StatusGatewayTimeout, "export interrupted")
-				return
-			}
 		}
 		state := watchProgress[anilistID]
 		m := totals[anilistID]
@@ -1792,6 +1905,25 @@ func (h *Handlers) ExportMAL(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		}
+		// An actual write: enforce the write cap and the wall-clock budget
+		// here (only writes consume either), then pace like MAL expects.
+		if writes >= exportWriteCap {
+			limited = true
+			break
+		}
+		if time.Since(start) >= exportTimeBudget {
+			limited = true
+			break
+		}
+		if writes > 0 && writes%3 == 0 {
+			select {
+			case <-time.After(1100 * time.Millisecond):
+			case <-r.Context().Done():
+				h.respondError(w, http.StatusGatewayTimeout, "export interrupted")
+				return
+			}
+		}
+		writes++
 		form := url.Values{}
 		// Progress rules live in exportProgress: PLANNING pushes 0, no
 		// finished local evidence leaves MAL's own count alone, and only
@@ -1812,33 +1944,61 @@ func (h *Handlers) ExportMAL(w http.ResponseWriter, r *http.Request) {
 		}
 		req.Header.Set("Authorization", "Bearer "+token.AccessToken)
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		wctx, wcancel := context.WithTimeout(r.Context(), 10*time.Second)
+		req = req.WithContext(wctx)
 		resp, err := h.h2Client.Do(req)
 		if err != nil {
+			wcancel()
 			failed++
+			h.log.Warn().Err(err).Int("malID", malID).Msg("mal export: write failed")
 			continue
 		}
-		io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
 		resp.Body.Close()
+		wcancel()
 		if resp.StatusCode == http.StatusOK {
 			exported++
 			exportedByStatus[wantStatus]++
 			if s := scores[anilistID]; s >= 1 && s <= 10 {
 				scoresSent++
 			}
+			if remoteEntry != nil {
+				prog := remoteProgress
+				if numWrite {
+					prog = num
+				}
+				sc := rem.Score
+				if wantScore >= 1 && wantScore <= 10 {
+					sc = wantScore
+				}
+				remoteEntry.update(malID, malListState{Status: statusForMAL(wantStatus), Progress: prog, Score: sc})
+			}
+		} else if resp.StatusCode == http.StatusTooManyRequests {
+			// Pause the chunk; the client re-runs and the
+			// exact-match diff skips everything already exported.
+			h.log.Warn().Int("malID", malID).Str("body", string(body)).Msg("mal export: rate limited, pausing chunk")
+			rateLimited = true
+			limited = true
+			break
 		} else {
 			failed++
+			h.log.Warn().Int("malID", malID).Int("status", resp.StatusCode).Str("body", string(body)).Msg("mal export: write rejected")
 		}
 	}
+	h.log.Info().Int("exported", exported).Int("skipped", skipped).Int("failed", failed).
+		Bool("limited", limited).Bool("rate_limited", rateLimited).
+		Int64("duration_ms", time.Since(start).Milliseconds()).Msg("mal export: done")
 	h.respondJSON(w, http.StatusOK, map[string]any{
-		"status":   "ok",
-		"provider": "mal",
-		"exported": exported,
-		"skipped":  skipped,
-		"failed":   failed,
-		"scores":   scoresSent,
-		"total":    len(anilistIDs),
-		"limited":  limited,
-		"statuses": exportedByStatus,
+		"status":       "ok",
+		"provider":     "mal",
+		"exported":     exported,
+		"skipped":      skipped,
+		"failed":       failed,
+		"scores":       scoresSent,
+		"total":        len(anilistIDs),
+		"limited":      limited,
+		"rate_limited": rateLimited,
+		"statuses":     exportedByStatus,
 	})
 }
 
@@ -1874,16 +2034,42 @@ func (h *Handlers) ExportAniList(w http.ResponseWriter, r *http.Request) {
 		ids = ids[:importExportCap]
 	}
 
-	watchProgress, progressErr := h.fetchWatchProgress(r.Context(), userID, ids)
+	// Independent DB prefetches in parallel: watch history (paged),
+	// stored bookmark statuses/totals and scores no longer serialize.
+	// Stored statuses drive per-title targeting (import-saved or
+	// watch-advanced); absent rows fall back to watch-derived targeting.
+	// Stored totals back completion when AniList has no episode count yet.
+	var watchProgress map[int]animeWatchProgress
+	var progressErr error
+	var bookmarkStatus map[int]string
+	var bookmarkTotals map[int]int
+	var scores map[int]int
+	var scoresErr error
+	var prefetchWG sync.WaitGroup
+	prefetchWG.Add(3)
+	go func() {
+		defer prefetchWG.Done()
+		watchProgress, progressErr = h.fetchWatchProgress(r.Context(), userID, ids)
+	}()
+	go func() {
+		defer prefetchWG.Done()
+		bookmarkStatus, bookmarkTotals = h.loadUserBookmarkStatus(r.Context(), userID)
+	}()
+	go func() {
+		defer prefetchWG.Done()
+		scores, scoresErr = h.loadUserAnimeScores(r.Context(), userID, ids)
+	}()
+	prefetchWG.Wait()
 	if progressErr != nil {
 		h.log.Warn().Err(progressErr).Msg("anilist export: watch history fetch failed, exporting without progress")
 		watchProgress = map[int]animeWatchProgress{}
 	}
-	// Stored list statuses drive per-title targeting (import-saved or
-	// watch-advanced); absent rows fall back to watch-derived targeting.
-	// Stored totals back completion when AniList has no episode count yet.
-	bookmarkStatus, bookmarkTotals := h.loadUserBookmarkStatus(r.Context(), userID)
-	scores, scoresErr := h.loadUserAnimeScores(r.Context(), userID, ids)
+	if bookmarkStatus == nil {
+		bookmarkStatus = map[int]string{}
+	}
+	if bookmarkTotals == nil {
+		bookmarkTotals = map[int]int{}
+	}
 	if scoresErr != nil {
 		h.log.Warn().Err(scoresErr).Msg("anilist export: ratings fetch failed, exporting without scores")
 		scores = map[int]int{}
@@ -1900,18 +2086,25 @@ func (h *Handlers) ExportAniList(w http.ResponseWriter, r *http.Request) {
 	}
 
 	totals := map[int]mediaMeta{}
-	// The meta lookup uses the public client (up to 3 instant requests for
-	// 150 titles): separate it from the paced authed burst by one interval.
-	if err := pacer.wait(exportCtx); err != nil {
-		h.respondError(w, http.StatusGatewayTimeout, "export interrupted")
-		return
+	// The meta lookup uses the public client, which on the VPS is the
+	// collocated mirror (localMirror): unlimited local reads that must not
+	// burn a 6s pacer slot of the 45s budget. Against the official endpoint
+	// it stays paced, separated from the authed burst by one interval.
+	localMeta := h.anilistClient != nil && h.anilistClient.localMirror
+	if !localMeta {
+		if err := pacer.wait(exportCtx); err != nil {
+			h.respondError(w, http.StatusGatewayTimeout, "export interrupted")
+			return
+		}
 	}
 	if m, merr := h.fetchMediaMeta(exportCtx, ids); merr == nil {
 		totals = m
 	} else {
 		h.log.Warn().Err(merr).Msg("anilist export: episode totals unavailable, using watch flags")
 	}
-	pacer.mark()
+	if !localMeta {
+		pacer.mark()
+	}
 	// Diff-then-write: fetch the provider's current state once and only
 	// write titles that actually differ. This collapses repeat exports to
 	// a couple of reads, and the paced batched writes below stay inside
@@ -2063,6 +2256,9 @@ func (h *Handlers) ExportAniList(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	h.log.Info().Int("exported", exported).Int("skipped", skipped).Int("failed", failed).
+		Bool("limited", limited).Bool("rate_limited", rateLimitedStop).
+		Int64("duration_ms", time.Since(start).Milliseconds()).Msg("anilist export: done")
 	h.respondJSON(w, http.StatusOK, map[string]any{
 		"status":       "ok",
 		"provider":     "anilist",
@@ -2082,7 +2278,22 @@ func (h *Handlers) ExportAniList(w http.ResponseWriter, r *http.Request) {
 // to the viewer and AniList answers such calls with a 400. call is how the
 // request is sent, the plain retry helper for imports, the paced export
 // call for exports.
+// anilistViewerIDCache caches Viewer IDs per token: the ID is stable for a
+// token's lifetime, and resolving it costs one paced (6s) AniList request
+// on every export chunk otherwise.
+var anilistViewerIDCache sync.Map // accessToken -> viewerIDCacheEntry
+
+type viewerIDCacheEntry struct {
+	id int
+	at time.Time
+}
+
 func (h *Handlers) fetchAniListViewerID(ctx context.Context, accessToken string, call anilistCall) (int, error) {
+	if v, ok := anilistViewerIDCache.Load(accessToken); ok {
+		if e, ok := v.(viewerIDCacheEntry); ok && e.id > 0 && time.Since(e.at) < viewerIDCacheTTL {
+			return e.id, nil
+		}
+	}
 	raw, err := call(ctx, `query { Viewer { id } }`, map[string]any{})
 	if err != nil {
 		return 0, err
@@ -2100,6 +2311,7 @@ func (h *Handlers) fetchAniListViewerID(ctx context.Context, accessToken string,
 	if out.Data.Viewer.ID <= 0 {
 		return 0, fmt.Errorf("AniList returned no viewer for this token")
 	}
+	anilistViewerIDCache.Store(accessToken, viewerIDCacheEntry{id: out.Data.Viewer.ID, at: time.Now()})
 	return out.Data.Viewer.ID, nil
 }
 
@@ -2269,8 +2481,21 @@ type malListState struct {
 // error so a mid-list failure still covers the pages read so far, callers
 // fall back to writing any title the diff could not confirm.
 func (h *Handlers) fetchMALListState(ctx context.Context, accessToken string) (map[int]malListState, error) {
+	remote, _, err := h.fetchMALListStateFor(ctx, accessToken, nil)
+	return remote, err
+}
+
+// fetchMALListStateFor is fetchMALListState with an early exit: when
+// needed (the MAL IDs this export will write) is non-nil, paging stops as
+// soon as every needed title has been seen. complete reports whether the
+// scan reached the end of the list (empty page) rather than the early
+// exit, an error, or the 1000-entry safety cap; the remote-state cache
+// uses it to decide whether a cached snapshot covers future needed sets.
+func (h *Handlers) fetchMALListStateFor(ctx context.Context, accessToken string, needed map[int]bool) (map[int]malListState, bool, error) {
 	remote := map[int]malListState{}
+	remaining := len(needed)
 	offset := 0
+	complete := false
 	for offset < 1000 {
 		u := fmt.Sprintf("https://api.myanimelist.net/v2/users/@me/animelist?limit=100&offset=%d&fields=list_status", offset)
 		req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
@@ -2280,12 +2505,12 @@ func (h *Handlers) fetchMALListState(ctx context.Context, accessToken string) (m
 		req.Header.Set("Authorization", "Bearer "+accessToken)
 		resp, err := h.h2Client.Do(req)
 		if err != nil {
-			return remote, err
+			return remote, false, err
 		}
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			return remote, fmt.Errorf("mal list fetch returned %s", resp.Status)
+			return remote, false, fmt.Errorf("mal list fetch returned %s", resp.Status)
 		}
 		var page struct {
 			Data []struct {
@@ -2300,9 +2525,10 @@ func (h *Handlers) fetchMALListState(ctx context.Context, accessToken string) (m
 			} `json:"data"`
 		}
 		if err := json.Unmarshal(raw, &page); err != nil {
-			return remote, err
+			return remote, false, err
 		}
 		if len(page.Data) == 0 {
+			complete = true
 			break
 		}
 		for _, e := range page.Data {
@@ -2312,12 +2538,67 @@ func (h *Handlers) fetchMALListState(ctx context.Context, accessToken string) (m
 					Score:    e.ListStatus.Score,
 					Progress: e.ListStatus.NumEpisodesWatched,
 				}
+				if needed[e.Node.ID] {
+					remaining--
+				}
 			}
 		}
 		offset += len(page.Data)
+		if needed != nil && remaining <= 0 {
+			break
+		}
 	}
-	return remote, nil
+	return remote, complete, nil
 }
+
+// malRemoteCacheEntry is one user's cached MAL remote-list snapshot.
+// Chunks of a single export re-run the same title set, so reusing the
+// snapshot for malRemoteCacheTTL (with write-through updates below) turns
+// every chunk after the first from a full MAL list paging into a map read.
+type malRemoteCacheEntry struct {
+	mu       sync.Mutex
+	at       time.Time
+	complete bool
+	state    map[int]malListState
+}
+
+func (e *malRemoteCacheEntry) snapshot() map[int]malListState {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make(map[int]malListState, len(e.state))
+	for k, v := range e.state {
+		out[k] = v
+	}
+	return out
+}
+
+// usableFor reports whether the snapshot is fresh and covers every needed
+// MAL ID (a complete scan covers any set; a partial/early-exit scan only
+// covers sets whose titles were all seen).
+func (e *malRemoteCacheEntry) usableFor(needed map[int]bool) bool {
+	if time.Since(e.at) >= malRemoteCacheTTL {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.complete {
+		return true
+	}
+	for id := range needed {
+		if _, ok := e.state[id]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *malRemoteCacheEntry) update(malID int, st malListState) {
+	e.mu.Lock()
+	e.state[malID] = st
+	e.mu.Unlock()
+}
+
+var malRemoteCache sync.Map // userID -> *malRemoteCacheEntry
 
 // anilistHTTPError is a non-200 GraphQL response. It carries the status code
 // and the server's Retry-After so rate-limited callers can wait out the
