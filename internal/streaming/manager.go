@@ -581,6 +581,16 @@ var collectorBudget = 4 * time.Second
 // is lost, it is only deferred past the first response.
 var collectorSoftBudget = 3 * time.Second
 
+// collectorTailExitAfter: earlier exit when the ONLY outstanding
+// collectors are the known tail (zenbu/novuscloud -- slowest, and zenbu
+// usually returns nothing after burning its whole budget). The priority
+// trio must have reported with servers; the tail still completes in the
+// background via the finisher, so nothing is lost beyond the first
+// response.
+var collectorTailExitAfter = 1500 * time.Millisecond
+
+var collectorTailProviders = map[string]bool{"zenbu": true, "novuscloud": true}
+
 // collectorFanOutResult is one collector's report to the fan-out barrier
 // (and, after an early exit, to the background finisher).
 type collectorFanOutResult struct {
@@ -730,11 +740,13 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 	// early exit cannot race collectors still finishing.
 	results := make(chan collectorFanOutResult, len(entries))
 	enabledCount := 0
+	var enabledNames []string
 	for _, e := range entries {
 		if !e.enabled {
 			continue
 		}
 		enabledCount++
+		enabledNames = append(enabledNames, e.name)
 		go func(e fanOutEntry) {
 			fresh := run(e.name, func(cctx context.Context) []core.Server {
 				return e.fn(cctx, anilistID, episode, lang)
@@ -775,6 +787,20 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 				reported[r.name] = true
 				collected[r.name] = r.servers
 				collectedServers += len(r.servers)
+				if collectorTailExitAfter > 0 && time.Since(fanStart) >= collectorTailExitAfter &&
+					reported["anipm"] && reported["kaa"] && reported["flixcloud"] && collectedServers > 0 {
+					tailOnly := true
+					for _, name := range enabledNames {
+						if !reported[name] && !collectorTailProviders[name] {
+							tailOnly = false
+							break
+						}
+					}
+					if tailOnly {
+						partial = true
+						break barrier
+					}
+				}
 			case <-softCh:
 				softCh = nil
 				if reported["anipm"] && reported["kaa"] && reported["flixcloud"] && collectedServers > 0 {
