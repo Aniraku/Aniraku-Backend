@@ -777,9 +777,23 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 	collectedServers := 0
 	partial := false
 	if enabledCount > 0 {
+		onlyTailOutstanding := func() bool {
+			for _, name := range enabledNames {
+				if !reported[name] && !collectorTailProviders[name] {
+					return false
+				}
+			}
+			return true
+		}
 		softTimer := time.NewTimer(collectorSoftBudget)
 		hardTimer := time.NewTimer(collectorBudget)
 		softCh := softTimer.C
+		var tailTimer *time.Timer
+		var tailCh <-chan time.Time
+		if collectorTailExitAfter > 0 {
+			tailTimer = time.NewTimer(collectorTailExitAfter)
+			tailCh = tailTimer.C
+		}
 	barrier:
 		for len(reported) < enabledCount {
 			select {
@@ -788,18 +802,19 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 				collected[r.name] = r.servers
 				collectedServers += len(r.servers)
 				if collectorTailExitAfter > 0 && time.Since(fanStart) >= collectorTailExitAfter &&
-					reported["anipm"] && reported["kaa"] && reported["flixcloud"] && collectedServers > 0 {
-					tailOnly := true
-					for _, name := range enabledNames {
-						if !reported[name] && !collectorTailProviders[name] {
-							tailOnly = false
-							break
-						}
-					}
-					if tailOnly {
-						partial = true
-						break barrier
-					}
+					reported["anipm"] && reported["kaa"] && reported["flixcloud"] && collectedServers > 0 &&
+					onlyTailOutstanding() {
+					partial = true
+					break barrier
+				}
+			case <-tailCh:
+				// No receive event may ever come again (only the tail is
+				// outstanding): re-check on the timer instead of sitting
+				// until the soft budget.
+				tailCh = nil
+				if reported["anipm"] && reported["kaa"] && reported["flixcloud"] && collectedServers > 0 && onlyTailOutstanding() {
+					partial = true
+					break barrier
 				}
 			case <-softCh:
 				softCh = nil
@@ -814,6 +829,9 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 		}
 		softTimer.Stop()
 		hardTimer.Stop()
+		if tailTimer != nil {
+			tailTimer.Stop()
+		}
 	}
 	if partial {
 		// First response ships what has reported; the stragglers keep
