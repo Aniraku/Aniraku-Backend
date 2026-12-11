@@ -727,35 +727,81 @@ func (h *Handlers) fetchWatchProgress(ctx context.Context, userID string, ids []
 	if len(uniq) == 0 {
 		return out, nil
 	}
-	for start := 0; start < len(uniq); start += watchIDChunk {
-		end := start + watchIDChunk
+	// Paging runs per 50-title group in parallel (concurrency capped): the
+	// groups partition the ID set, so local folds merge by assignment with
+	// no overlap semantics to reconcile. Cursor paging inside a group
+	// still advances by rows actually returned, so a server-side clamp
+	// smaller than watchPageSize cannot skip rows. Sequential paging of a
+	// full chunk serialized every page of every title (One Piece alone is
+	// ~1100 rows) behind one request at a time.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type chunkResult struct {
+		progress map[int]animeWatchProgress
+		err      error
+	}
+	sem := make(chan struct{}, 4)
+	ch := make(chan chunkResult, len(uniq)/50+1)
+	launched := 0
+	for start := 0; start < len(uniq); start += 50 {
+		end := start + 50
 		if end > len(uniq) {
 			end = len(uniq)
 		}
-		// Cursor paging: advance by the rows actually returned, so a
-		// server-side clamp smaller than watchPageSize cannot skip rows.
-		offset := 0
-		for {
-			resp, err := h.supabaseRequest(ctx, "GET", watchHistoryPath(userID, uniq[start:end], offset), nil, nil)
-			if err != nil {
-				return nil, err
+		launched++
+		go func(chunk []int) {
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				ch <- chunkResult{err: ctx.Err()}
+				return
 			}
-			if resp.StatusCode != http.StatusOK {
+			local := make(map[int]animeWatchProgress, len(chunk))
+			offset := 0
+			for {
+				resp, err := h.supabaseRequest(ctx, "GET", watchHistoryPath(userID, chunk, offset), nil, nil)
+				if err != nil {
+					ch <- chunkResult{err: err}
+					return
+				}
+				if resp.StatusCode != http.StatusOK {
+					resp.Body.Close()
+					ch <- chunkResult{err: fmt.Errorf("watch history fetch returned %s", resp.Status)}
+					return
+				}
+				var rows []watchHistoryRow
+				err = json.NewDecoder(resp.Body).Decode(&rows)
 				resp.Body.Close()
-				return nil, fmt.Errorf("watch history fetch returned %s", resp.Status)
+				if err != nil {
+					ch <- chunkResult{err: err}
+					return
+				}
+				foldWatchRows(local, rows)
+				if len(rows) == 0 {
+					break
+				}
+				offset += len(rows)
 			}
-			var rows []watchHistoryRow
-			err = json.NewDecoder(resp.Body).Decode(&rows)
-			resp.Body.Close()
-			if err != nil {
-				return nil, err
+			ch <- chunkResult{progress: local}
+		}(uniq[start:end])
+	}
+	var firstErr error
+	for i := 0; i < launched; i++ {
+		r := <-ch
+		if r.err != nil {
+			if firstErr == nil {
+				firstErr = r.err
+				cancel()
 			}
-			foldWatchRows(out, rows)
-			if len(rows) == 0 {
-				break
-			}
-			offset += len(rows)
+			continue
 		}
+		for id, st := range r.progress {
+			out[id] = st
+		}
+	}
+	if firstErr != nil {
+		return nil, firstErr
 	}
 	return out, nil
 }
@@ -919,61 +965,105 @@ func (h *Handlers) loadUserAnimeScores(ctx context.Context, userID string, ids [
 	if len(uniq) == 0 {
 		return scores, nil
 	}
-	sum := map[int]int{}
-	count := map[int]int{}
+	// Chunks page in parallel (capped concurrency); chunks partition the
+	// ID set, so per-chunk averages merge by assignment.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type chunkResult struct {
+		averages map[int]int
+		err      error
+	}
+	sem := make(chan struct{}, 4)
+	ch := make(chan chunkResult, len(uniq)/100+1)
+	launched := 0
 	for start := 0; start < len(uniq); start += 100 {
 		end := start + 100
 		if end > len(uniq) {
 			end = len(uniq)
 		}
-		strIDs := make([]string, 0, end-start)
-		for _, id := range uniq[start:end] {
-			strIDs = append(strIDs, strconv.Itoa(id))
-		}
-		offset := 0
-		for {
-			resp, err := h.supabaseRequest(ctx, "GET",
-				"/rest/v1/episode_ratings?select=anime_id,score&user_id=eq."+encodePath(userID)+
-					"&anime_id=in.("+strings.Join(strIDs, ",")+")&limit="+strconv.Itoa(watchPageSize)+
-					"&offset="+strconv.Itoa(offset),
-				nil, nil)
-			if err != nil {
-				return scores, err
+		chunk := uniq[start:end]
+		launched++
+		go func() {
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				ch <- chunkResult{err: ctx.Err()}
+				return
 			}
-			if resp.StatusCode != http.StatusOK {
-				resp.Body.Close()
-				return scores, fmt.Errorf("ratings fetch returned %s", resp.Status)
+			strIDs := make([]string, 0, len(chunk))
+			for _, id := range chunk {
+				strIDs = append(strIDs, strconv.Itoa(id))
 			}
-			var rows []struct {
-				AnimeID int `json:"anime_id"`
-				Score   int `json:"score"`
-			}
-			err = json.NewDecoder(resp.Body).Decode(&rows)
-			resp.Body.Close()
-			if err != nil {
-				return scores, err
-			}
-			for _, r := range rows {
-				if r.AnimeID > 0 && r.Score >= 1 && r.Score <= 10 {
-					sum[r.AnimeID] += r.Score
-					count[r.AnimeID]++
+			sum := map[int]int{}
+			count := map[int]int{}
+			offset := 0
+			for {
+				resp, err := h.supabaseRequest(ctx, "GET",
+					"/rest/v1/episode_ratings?select=anime_id,score&user_id=eq."+encodePath(userID)+
+						"&anime_id=in.("+strings.Join(strIDs, ",")+")&limit="+strconv.Itoa(watchPageSize)+
+						"&offset="+strconv.Itoa(offset),
+					nil, nil)
+				if err != nil {
+					ch <- chunkResult{err: err}
+					return
 				}
+				if resp.StatusCode != http.StatusOK {
+					resp.Body.Close()
+					ch <- chunkResult{err: fmt.Errorf("ratings fetch returned %s", resp.Status)}
+					return
+				}
+				var rows []struct {
+					AnimeID int `json:"anime_id"`
+					Score   int `json:"score"`
+				}
+				err = json.NewDecoder(resp.Body).Decode(&rows)
+				resp.Body.Close()
+				if err != nil {
+					ch <- chunkResult{err: err}
+					return
+				}
+				for _, r := range rows {
+					if r.AnimeID > 0 && r.Score >= 1 && r.Score <= 10 {
+						sum[r.AnimeID] += r.Score
+						count[r.AnimeID]++
+					}
+				}
+				if len(rows) == 0 {
+					break
+				}
+				offset += len(rows)
 			}
-			if len(rows) == 0 {
-				break
+			averages := make(map[int]int, len(count))
+			for id, n := range count {
+				avg := (sum[id] + n/2) / n
+				if avg < 1 {
+					avg = 1
+				}
+				if avg > 10 {
+					avg = 10
+				}
+				averages[id] = avg
 			}
-			offset += len(rows)
+			ch <- chunkResult{averages: averages}
+		}()
+	}
+	var firstErr error
+	for i := 0; i < launched; i++ {
+		r := <-ch
+		if r.err != nil {
+			if firstErr == nil {
+				firstErr = r.err
+				cancel()
+			}
+			continue
+		}
+		for id, avg := range r.averages {
+			scores[id] = avg
 		}
 	}
-	for id, n := range count {
-		avg := (sum[id] + n/2) / n
-		if avg < 1 {
-			avg = 1
-		}
-		if avg > 10 {
-			avg = 10
-		}
-		scores[id] = avg
+	if firstErr != nil {
+		return map[int]int{}, firstErr
 	}
 	return scores, nil
 }
@@ -2494,23 +2584,27 @@ func (h *Handlers) fetchMALListState(ctx context.Context, accessToken string) (m
 func (h *Handlers) fetchMALListStateFor(ctx context.Context, accessToken string, needed map[int]bool) (map[int]malListState, bool, error) {
 	remote := map[int]malListState{}
 	remaining := len(needed)
-	offset := 0
-	complete := false
-	for offset < 1000 {
+	type pageEntry struct {
+		id       int
+		status   string
+		score    int
+		progress int
+	}
+	fetchPage := func(pageCtx context.Context, offset int) ([]pageEntry, error) {
 		u := fmt.Sprintf("https://api.myanimelist.net/v2/users/@me/animelist?limit=100&offset=%d&fields=list_status", offset)
-		req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+		req, err := http.NewRequestWithContext(pageCtx, "GET", u, nil)
 		if err != nil {
-			break
+			return nil, err
 		}
 		req.Header.Set("Authorization", "Bearer "+accessToken)
 		resp, err := h.h2Client.Do(req)
 		if err != nil {
-			return remote, false, err
+			return nil, err
 		}
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			return remote, false, fmt.Errorf("mal list fetch returned %s", resp.Status)
+			return nil, fmt.Errorf("mal list fetch returned %s", resp.Status)
 		}
 		var page struct {
 			Data []struct {
@@ -2525,28 +2619,95 @@ func (h *Handlers) fetchMALListStateFor(ctx context.Context, accessToken string,
 			} `json:"data"`
 		}
 		if err := json.Unmarshal(raw, &page); err != nil {
-			return remote, false, err
+			return nil, err
 		}
-		if len(page.Data) == 0 {
-			complete = true
-			break
-		}
+		entries := make([]pageEntry, 0, len(page.Data))
 		for _, e := range page.Data {
 			if e.Node.ID > 0 {
-				remote[e.Node.ID] = malListState{
-					Status:   e.ListStatus.Status,
-					Score:    e.ListStatus.Score,
-					Progress: e.ListStatus.NumEpisodesWatched,
-				}
-				if needed[e.Node.ID] {
-					remaining--
-				}
+				entries = append(entries, pageEntry{
+					id:       e.Node.ID,
+					status:   e.ListStatus.Status,
+					score:    e.ListStatus.Score,
+					progress: e.ListStatus.NumEpisodesWatched,
+				})
 			}
 		}
-		offset += len(page.Data)
+		return entries, nil
+	}
+	apply := func(entries []pageEntry) {
+		for _, e := range entries {
+			remote[e.id] = malListState{Status: e.status, Score: e.score, Progress: e.progress}
+			if needed[e.id] {
+				remaining--
+			}
+		}
+	}
+	// First page sequential: needed titles often surface early, and a
+	// short first page means the whole list fits in one fetch.
+	first, err := fetchPage(ctx, 0)
+	if err != nil {
+		return remote, false, err
+	}
+	apply(first)
+	if len(first) == 0 {
+		return remote, true, nil
+	}
+	if needed != nil && remaining <= 0 {
+		return remote, false, nil
+	}
+	if len(first) < 100 {
+		return remote, true, nil
+	}
+	// Remaining pages (offsets 100..900) fetch in parallel, capped at 4
+	// in flight. MAL pages are independent; sequential paging of a
+	// 1000-entry list cost ~10 serial round trips on the first chunk
+	// (later chunks reuse the remote-state cache). The child context is
+	// cancelled as soon as every needed title is found or a page fails.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type pageResult struct {
+		entries []pageEntry
+		err     error
+	}
+	sem := make(chan struct{}, 4)
+	ch := make(chan pageResult, 9)
+	launched := 0
+	for offset := 100; offset < 1000; offset += 100 {
+		launched++
+		go func(off int) {
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				ch <- pageResult{err: ctx.Err()}
+				return
+			}
+			entries, ferr := fetchPage(ctx, off)
+			ch <- pageResult{entries: entries, err: ferr}
+		}(offset)
+	}
+	complete := false
+	var firstErr error
+	for i := 0; i < launched; i++ {
+		r := <-ch
+		if r.err != nil {
+			if firstErr == nil {
+				firstErr = r.err
+				cancel()
+			}
+			continue
+		}
+		apply(r.entries)
+		if len(r.entries) < 100 {
+			complete = true
+		}
 		if needed != nil && remaining <= 0 {
+			cancel()
 			break
 		}
+	}
+	if firstErr != nil {
+		return remote, false, firstErr
 	}
 	return remote, complete, nil
 }
