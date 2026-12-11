@@ -571,6 +571,17 @@ func containsHentai(genres []string) bool {
 // collector (Novuscloud) finishes in ~2.7s; 6s only added tail latency.
 var collectorBudget = 4 * time.Second
 
+// collectorSoftBudget: the fan-out barrier stops waiting at this point
+// (instead of the hard collectorBudget) once the priority trio
+// (AniPM/Kaa/FlixCloud) has reported with servers. The tail past 3s in
+// practice is almost always a blackholed upstream (zenbu regularly burns
+// the full 4s returning nothing), so waiting for it only adds latency to
+// cold /servers responses. Partial rounds are NOT stored as stable
+// snapshots (the stability layer already gives kaa/zenbu-less lists a 5s
+// TTL); collectors still finishing in the background update their
+// provider last-good snapshots as usual.
+var collectorSoftBudget = 3 * time.Second
+
 const serverFanOutLifetime = 15 * time.Second
 
 // FindAllServers lists every selectable server per lang (quality selection
@@ -646,7 +657,10 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 	}()
 
 	var akServers, axServers, zkServers, fcServers, nnServers, kaServers, agServers, awServers, mvServers, zbServers, nvServers, avServers, axoServers, pmServers []core.Server
-	var wg sync.WaitGroup
+	// fanCtx cancels the collectors still outstanding when the barrier
+	// exits early (soft/hard budget); completed collectors are unaffected.
+	fanCtx, fanCancel := context.WithCancel(ctx)
+	defer fanCancel()
 
 	fanStart := time.Now()
 	var dmu sync.Mutex
@@ -661,7 +675,7 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 	// response past the ceiling (the inner ops inherit it and fail fast).
 	run := func(name string, fn func(context.Context) []core.Server) []core.Server {
 		start := time.Now()
-		bctx, cancel := context.WithTimeout(ctx, collectorBudget)
+		bctx, cancel := context.WithTimeout(fanCtx, collectorBudget)
 		out := fn(bctx)
 		cancel()
 		dmu.Lock()
@@ -702,19 +716,29 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 		{"anixo", &axoServers, m.collectAnixoServers, !hentai},
 		{"anipm", &pmServers, m.collectAniPMServers, !hentai},
 	}
+	// Collectors report through a buffered results channel; only this
+	// goroutine writes the destination slots, so the barrier can stop
+	// waiting (soft/hard budget) without data races against collectors
+	// still finishing in the background.
+	type collectorResult struct {
+		name    string
+		servers []core.Server
+	}
+	results := make(chan collectorResult, len(entries))
+	dstByName := make(map[string]*[]core.Server, len(entries))
+	enabledCount := 0
 	for _, e := range entries {
-		e := e
+		dstByName[e.name] = e.dst
 		if !e.enabled {
 			continue
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		enabledCount++
+		go func(e fanOutEntry) {
 			fresh := run(e.name, func(cctx context.Context) []core.Server {
 				return e.fn(cctx, anilistID, episode, lang)
 			})
 			if e.name == "megavid" {
-				*e.dst = fresh
+				results <- collectorResult{e.name, fresh}
 				return
 			}
 			stable, reused := stability.stabilizeProvider(providerRequestKey{
@@ -726,16 +750,47 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 				providerFallbacks++
 				dmu.Unlock()
 			}
-			*e.dst = stable
-		}()
+			results <- collectorResult{e.name, stable}
+		}(e)
 	}
 
-	// External download links (AnimeDL/animeheaven) removed (2026-11-20,
-	// operator): the third-party download source is gone from responses.
-
-	// Fan-out barrier: every provider collector above runs on the WaitGroup;
-	// the merge below reads their slots only after all of them land.
-	wg.Wait()
+	// Fan-out barrier: wait for every collector, with two early exits --
+	// the soft budget once the priority trio reported with servers, and
+	// the hard budget unconditionally (a collector ignoring its context
+	// can no longer pin the response past collectorBudget).
+	reported := make(map[string]bool, enabledCount)
+	collectedServers := 0
+	if enabledCount > 0 {
+		softTimer := time.NewTimer(collectorSoftBudget)
+		hardTimer := time.NewTimer(collectorBudget)
+		softCh := softTimer.C
+		partial := false
+	barrier:
+		for len(reported) < enabledCount {
+			select {
+			case r := <-results:
+				reported[r.name] = true
+				collectedServers += len(r.servers)
+				if dst := dstByName[r.name]; dst != nil {
+					*dst = r.servers
+				}
+			case <-softCh:
+				softCh = nil
+				if reported["anipm"] && reported["kaa"] && reported["flixcloud"] && collectedServers > 0 {
+					partial = true
+					break barrier
+				}
+			case <-hardTimer.C:
+				partial = true
+				break barrier
+			}
+		}
+		softTimer.Stop()
+		hardTimer.Stop()
+		if partial {
+			fanCancel()
+		}
+	}
 
 	// Merged downloads for Zoko: Zoko's own link plus the already-fetched
 	// Anikoto download links together, falling back to one downloads-only
@@ -784,12 +839,19 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 		allServers = stability.storeList(cacheKey, allServers, time.Now())
 	}
 
+	dmu.Lock()
+	logCollectorMs := make(map[string]int64, len(collectorMs))
+	for k, v := range collectorMs {
+		logCollectorMs[k] = v
+	}
+	logFallbacks := providerFallbacks
+	dmu.Unlock()
 	m.log.Info().
 		Str("anilistId", anilistID).Int("episode", episode).Str("lang", lang).
 		Int("servers", len(allServers)).
-		Int("providerFallbacks", providerFallbacks).
+		Int("providerFallbacks", logFallbacks).
 		Int64("totalMs", time.Since(fanStart).Milliseconds()).
-		Interface("collectorMs", collectorMs).
+		Interface("collectorMs", logCollectorMs).
 		Msg("servers: fan-out complete")
 
 	result = allServers
