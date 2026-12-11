@@ -10,7 +10,10 @@ Go service layer for the Aniraku web and Android clients.
 &nbsp; · &nbsp;
 <a href="https://discord.gg/kFajq9R9Ft">Discord</a>
 &nbsp; · &nbsp;
+<a href="https://t.me/aniraku_updates">Telegram</a>
+&nbsp; · &nbsp;
 <a href="CONTRIBUTING.md">Contribute</a>
+&nbsp; · &nbsp;
 <a href="LICENSE">License</a>
 
 </div>
@@ -28,13 +31,14 @@ Aniraku is open source. Voluntary support helps fund **hosting, releases, and op
 
 > [!CAUTION]
 >If it has saved you time, a small donation keeps it up. And the library keeps growing. Feature requests and metadata corrections go through the [issue tracker](https://github.com/Aniraku/Aniraku-Backend/issues).
-
+> 
 <p align="center">
+  <a href="https://discord.gg/kFajq9R9Ft"><img src="https://img.shields.io/badge/Discord-Join%20the%20server-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the Aniraku Discord" /></a>
+  <a href="https://t.me/aniraku_updates"><img src="https://img.shields.io/badge/Telegram-Join%20updates-26A5E4?style=for-the-badge&logo=telegram&logoColor=white" alt="Join Aniraku on Telegram" /></a>
   <a href="https://patreon.com/ShoIslam"><img src="https://img.shields.io/badge/Support_on_Patreon-FF4D4D?style=for-the-badge&logo=patreon&logoColor=white" alt="Support on Patreon" /></a>
 </p>
 <p align="center">
-  <img src="./assets/images/binance-pay-qr.png" width="190" alt="Binance Pay QR code for UID 1098400042" /><br>
-  <sub>Binance Pay UID <code>1098400042</code> · full details in <a href="./SUPPORT.md">SUPPORT.md</a></sub>
+  <sub>Patreon · USDT on BSC (BEP20) <code>0x4f30f37d12a55245b30e847bad3e2243d87f8377</code> · full details in <a href="./SUPPORT.md">SUPPORT.md</a></sub>
 </p>
 
 ## What this service does
