@@ -471,6 +471,7 @@ func (h *Handlers) refreshBookmarks(ctx context.Context, st *notifierState) {
 			delete(st.book, id)
 		}
 	}
+	h.log.Info().Int("bookedShows", len(st.book)).Msg("source notifier: bookmark book refreshed")
 }
 
 // refreshOneAiring re-queries AniList for the next stale book entry (one
@@ -537,7 +538,29 @@ func (h *Handlers) refreshOneAiring(ctx context.Context, st *notifierState) {
 	}
 
 	// RELEASING only: every branch below exists to announce episodes.
-	if media.Status != "RELEASING" || media.NextAiringEpisode == nil {
+	if media.Status != "RELEASING" {
+		return
+	}
+	if media.NextAiringEpisode == nil {
+		// No future airing row known (snapshot edges exhausted or the
+		// mirror nulled a stale next episode): the episode last
+		// observed as upcoming has almost certainly aired. Schedule
+		// its check from the observation time -- one step per refresh
+		// cycle -- instead of staying blind until a future episode
+		// surfaces. The DB notifiedUsers dedupe keeps overlaps safe,
+		// and addCheck's window guard drops ancient observations.
+		if entry.lastSeenNext > 0 {
+			ep := entry.lastSeenNext
+			before := len(entry.checks)
+			addCheck(ep, entry.lastSeenAt)
+			if len(entry.checks) > before {
+				h.log.Info().Int("animeId", target).Int("episode", ep).
+					Time("airedAt", entry.lastSeenAt).
+					Msg("source notifier: aired episode inferred (nextAiringEpisode missing), probe scheduled")
+			}
+			entry.lastSeenNext++
+			entry.lastSeenAt = now
+		}
 		return
 	}
 	next := media.NextAiringEpisode.Episode
