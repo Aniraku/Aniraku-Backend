@@ -909,7 +909,7 @@ func (m *Manager) finishServerFanOut(ctx context.Context, cacheKey serverRequest
 	// priority as the primary sort key, so this order is what the player
 	// sees even when verdicts differ.
 	allServers := pools["anipm"]
-	for _, pool := range [][]core.Server{pools["kaa"], pools["flixcloud"], pools["miruro"], mvServers, pools["anv"], pools["animex"], pools["anikoto"], zkServers, nnServers, pools["animegg"], pools["aniwaves"], pools["zenbu"], pools["novuscloud"], pools["anixo"]} {
+	for _, pool := range [][]core.Server{pools["kaa"], pools["miruro"], pools["flixcloud"], mvServers, pools["anv"], pools["animex"], pools["anikoto"], zkServers, nnServers, pools["animegg"], pools["aniwaves"], pools["zenbu"], pools["novuscloud"], pools["anixo"]} {
 		allServers = append(allServers, pool...)
 	}
 	// Same-language subtitle tracks get distinguishable lang codes before
@@ -1241,14 +1241,16 @@ func mergeDownloadLinks(primary, fallback []core.DownloadLink) []core.DownloadLi
 
 // serverVerdictRank maps a server's best per-source verification tag to a
 // comparable rank (proxy > direct > embed > dead).
-// providerPlayOrder is the operator's playback priority (2026-11-24):
-// AniPM, Kaa, FlixCloud, MegaPlay (megavid), AnV, AnimeX, then every other
-// provider. It is the PRIMARY sort key; the playback verdict only breaks
-// ties inside one provider, so a healthy provider can never be demoted
-// below a lower-priority one.
+// providerPlayOrder is the operator's playback priority (2026-11-24;
+// Miruro inserted 2026-12-12 between Kaa and FlixCloud):
+// AniPM, Kaa, Miruro, FlixCloud, MegaPlay (megavid), AnV, AnimeX, then
+// every other provider. It is the PRIMARY sort key; the playback verdict
+// only breaks ties inside one provider, so a healthy provider can never
+// be demoted below a lower-priority one.
 var providerPlayOrder = map[string]int{
 	"anipm":     60,
 	"kaa":       50,
+	"miruro":    45,
 	"flixcloud": 40,
 	"megavid":   30,
 	"anv":       20,
