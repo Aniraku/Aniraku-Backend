@@ -473,13 +473,26 @@ func (m *Manager) getSourcesForProviderWithSlug(ctx context.Context, episode int
 			return result, nil
 		}
 		return nil, fmt.Errorf("novuscloud: no sources for this episode")
-	case "miruro", "hop", "bonk", "bee", "moo", "ally", "pewe", "kiwi", "mimi", "ogflix", "zenime", "tryembed", "astro", "beta", "skye", "zen", "pocky", "linda", "minto":
-		return nil, fmt.Errorf("provider %q removed - use anikoto, zoko or flixcloud", provider)
+	case "miruro", "anmitsu":
+		// The strm.cx Miruro provider (2026-12-12): first in the reranked
+		// playback order (no watermark). This case must precede the
+		// removed-provider aliases below, which belonged to the old
+		// Miruro lineup dropped in November.
+		result, err := m.tryMiruro(ctx, animeID, episode, lang, quality)
+		if err != nil {
+			return nil, err
+		}
+		if result != nil && len(result.Sources) > 0 {
+			return result, nil
+		}
+		return nil, fmt.Errorf("miruro: no sources for this episode")
+	case "hop", "bonk", "bee", "moo", "ally", "pewe", "kiwi", "mimi", "ogflix", "zenime", "tryembed", "astro", "beta", "skye", "zen", "pocky", "linda", "minto":
+		return nil, fmt.Errorf("provider %q removed - use miruro, anikoto, zoko or flixcloud", provider)
 	}
 	var lastErr error
-	// Automatic fallback order (2026-11-24, operator): AniPM first, then
-	// Kaa, FlixCloud, MegaPlay (megavid), AnV, AnimeX, then the remaining
-	// providers in their existing order. The first provider that returns
+	// Automatic fallback order (2026-12-12 rerank, operator): Miruro
+	// first, then AniPM, Kaa, FlixCloud, Zoko, AnimeX, AnV, AniXo,
+	// NovusCloud, MegaPlay, Anikoto. The first provider that returns
 	// sources wins; every later entry is only a backup.
 	// Hentai titles only ever reach FlixCloud (Reanime embeds, covers
 	// hentai) and Zoko (MAL-keyed, when unpaused); the gated providers
@@ -498,9 +511,15 @@ func (m *Manager) getSourcesForProviderWithSlug(ctx context.Context, episode int
 				func() (*core.StreamResult, error) { return m.tryZoko(ctx, animeID, episode, lang, quality) })
 		}
 	} else {
-		// Playback priority (2026-11-24, operator): AniPM, Kaa, FlixCloud,
-		// MegaPlay, AnV, AnimeX, then the rest.
+		// Playback priority (2026-12-12 rerank, operator): Miruro first
+		// (no watermark), AniPM, Kaa, FlixCloud, Zoko, AnimeX, AnV,
+		// AniXo, NovusCloud, MegaPlay, Anikoto. Zenbu dropped here too
+		// (removed from the lineup 2026-12-12; explicit requests still
+		// reach tryZenbu through its provider case).
 		candidates = []func() (*core.StreamResult, error){
+			func() (*core.StreamResult, error) {
+				return m.tryMiruro(ctx, animeID, episode, lang, quality)
+			},
 			func() (*core.StreamResult, error) {
 				return m.tryAniPM(ctx, animeID, episode, lang, quality)
 			},
@@ -510,35 +529,35 @@ func (m *Manager) getSourcesForProviderWithSlug(ctx context.Context, episode int
 			func() (*core.StreamResult, error) {
 				return m.tryFlixCloudWithSlug(ctx, animeID, episode, lang, quality, slug)
 			},
-			func() (*core.StreamResult, error) {
-				return m.tryMegaVid(ctx, animeID, episode, lang, quality)
-			},
-			func() (*core.StreamResult, error) {
-				return m.tryAnv(ctx, animeID, episode, lang, quality)
-			},
-			func() (*core.StreamResult, error) {
-				return m.tryAnimeX(ctx, animeID, episode, lang, quality)
-			},
-			func() (*core.StreamResult, error) {
-				return m.tryAnikoto(ctx, animeID, episode, lang, quality)
-			},
 		}
 		if !zokoPaused {
 			candidates = append(candidates,
 				func() (*core.StreamResult, error) { return m.tryZoko(ctx, animeID, episode, lang, quality) })
 		}
+		candidates = append(candidates,
+			func() (*core.StreamResult, error) {
+				return m.tryAnimeX(ctx, animeID, episode, lang, quality)
+			},
+			func() (*core.StreamResult, error) {
+				return m.tryAnv(ctx, animeID, episode, lang, quality)
+			},
+			func() (*core.StreamResult, error) {
+				return m.tryAnixo(ctx, animeID, episode, lang, quality)
+			},
+			func() (*core.StreamResult, error) {
+				return m.tryNovuscloud(ctx, animeID, episode, lang, quality)
+			},
+			func() (*core.StreamResult, error) {
+				return m.tryMegaVid(ctx, animeID, episode, lang, quality)
+			},
+			func() (*core.StreamResult, error) {
+				return m.tryAnikoto(ctx, animeID, episode, lang, quality)
+			})
 		if animeggEnabled {
 			candidates = append(candidates, func() (*core.StreamResult, error) {
 				return m.tryAnimeGG(ctx, animeID, episode, lang, quality)
 			})
 		}
-		candidates = append(candidates, func() (*core.StreamResult, error) {
-			return m.tryZenbu(ctx, animeID, episode, lang, quality)
-		}, func() (*core.StreamResult, error) {
-			return m.tryNovuscloud(ctx, animeID, episode, lang, quality)
-		}, func() (*core.StreamResult, error) {
-			return m.tryAnixo(ctx, animeID, episode, lang, quality)
-		})
 	}
 	for _, try := range candidates {
 		res, err := try()
@@ -716,29 +735,29 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 		fn      func(context.Context, string, int, string) []core.Server
 		enabled bool
 	}
+	// Fan-out launch + merge order follows the 2026-12-12 rerank
+	// (providerPlayOrder): Miruro first (no watermark), AniPM, Kaa,
+	// FlixCloud, Zoko, AnimeX, AnV, AniXo, NovusCloud, MegaPlay, Anikoto.
 	entries := []fanOutEntry{
-		// FlixCloud first (2026-11-20, operator): the main server — its
-		// Yokan/Monaka/Mikan slots lead both the server list and playback.
-		{"flixcloud", nil, m.collectFlixServers, true},
 		{"miruro", nil, m.collectMiruroServers, !hentai},
-		{"anikoto", nil, m.collectAnikotoServers, !hentai},
-		{"animex", nil, m.collectAnimeXServers, !hentai},
-		{"zoko", nil, m.collectZokoServers, !zokoPaused},
-		{"supaplay", nil, m.collectNiNServers, false}, // disabled (2026-12-03): 6s hangs, returns 0 sources; was the tail on /servers
+		{"anipm", nil, m.collectAniPMServers, !hentai},
 		{"kaa", nil, m.collectKaaServers, !hentai},
+		{"flixcloud", nil, m.collectFlixServers, true},
+		{"zoko", nil, m.collectZokoServers, !zokoPaused},
+		{"animex", nil, m.collectAnimeXServers, !hentai},
+		{"anv", nil, m.collectAnvServers, !hentai},
+		{"anixo", nil, m.collectAnixoServers, !hentai},
+		{"novuscloud", nil, m.collectNovuscloudServers, !hentai},
+		{"megavid", nil, m.collectMegaVidServers, !hentai},
+		{"anikoto", nil, m.collectAnikotoServers, !hentai},
+		{"supaplay", nil, m.collectNiNServers, false}, // disabled (2026-12-03): 6s hangs, returns 0 sources; was the tail on /servers
 		{"animegg", nil, m.collectAnimeGGServers, animeggEnabled && !hentai},
 		// {"aniwaves", nil, m.collectAniWavesServers, !hentai}, // disabled (2026-11-05, operator): its edges hang to the collector budget (12s stalls, breaker strikes 6-9) and the operator dropped it from the lineup
-
-		{"megavid", nil, m.collectMegaVidServers, !hentai},
 		// zenbu removed from the lineup (2026-12-12): its megadown index
 		// CF-blocks every server-side client class (403 for curl/Go/
 		// impersonated browsers from datacenter AND residential egress);
 		// megavid covers the same MegaPlay library through its own route.
 		// mkissa removed (2026-11-21, operator): deleted from the lineup.
-		{"novuscloud", nil, m.collectNovuscloudServers, !hentai},
-		{"anv", nil, m.collectAnvServers, !hentai},
-		{"anixo", nil, m.collectAnixoServers, !hentai},
-		{"anipm", nil, m.collectAniPMServers, !hentai},
 	}
 	// Collectors report through a buffered results channel; only the
 	// barrier (or its background finisher) writes result slots, so an
@@ -807,7 +826,7 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 				collected[r.name] = r.servers
 				collectedServers += len(r.servers)
 				if collectorTailExitAfter > 0 && time.Since(fanStart) >= collectorTailExitAfter &&
-					reported["anipm"] && reported["kaa"] && reported["flixcloud"] && collectedServers > 0 &&
+					reported["miruro"] && reported["anipm"] && reported["kaa"] && collectedServers > 0 &&
 					onlyTailOutstanding() {
 					partial = true
 					break barrier
@@ -817,13 +836,13 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 				// outstanding): re-check on the timer instead of sitting
 				// until the soft budget.
 				tailCh = nil
-				if reported["anipm"] && reported["kaa"] && reported["flixcloud"] && collectedServers > 0 && onlyTailOutstanding() {
+				if reported["miruro"] && reported["anipm"] && reported["kaa"] && collectedServers > 0 && onlyTailOutstanding() {
 					partial = true
 					break barrier
 				}
 			case <-softCh:
 				softCh = nil
-				if reported["anipm"] && reported["kaa"] && reported["flixcloud"] && collectedServers > 0 {
+				if reported["miruro"] && reported["anipm"] && reported["kaa"] && collectedServers > 0 {
 					partial = true
 					break barrier
 				}
@@ -906,13 +925,14 @@ func (m *Manager) finishServerFanOut(ctx context.Context, cacheKey serverRequest
 		provider:         "megavid",
 	}, mvServers, true, time.Now())
 
-	// Provider merge order is fixed (2026-11-24, operator): AniPM, Kaa,
-	// FlixCloud, MegaPlay, AnV, AnimeX, then the remaining providers in
-	// their existing order. serverVerdictRank below applies the same
-	// priority as the primary sort key, so this order is what the player
-	// sees even when verdicts differ.
-	allServers := pools["anipm"]
-	for _, pool := range [][]core.Server{pools["kaa"], pools["miruro"], pools["flixcloud"], mvServers, pools["anv"], pools["animex"], pools["anikoto"], zkServers, nnServers, pools["animegg"], pools["aniwaves"], pools["novuscloud"], pools["anixo"]} {
+	// Provider merge order is fixed (2026-12-12 rerank, operator):
+	// Miruro, AniPM, Kaa, FlixCloud, Zoko, AnimeX, AnV, AniXo,
+	// NovusCloud, MegaPlay, Anikoto, then the dormant pools.
+	// serverVerdictRank below applies the same priority as the primary
+	// sort key, so this order is what the player sees even when verdicts
+	// differ.
+	allServers := pools["miruro"]
+	for _, pool := range [][]core.Server{pools["anipm"], pools["kaa"], pools["flixcloud"], zkServers, pools["animex"], pools["anv"], pools["anixo"], pools["novuscloud"], mvServers, pools["anikoto"], nnServers, pools["animegg"], pools["aniwaves"]} {
 		allServers = append(allServers, pool...)
 	}
 	// Same-language subtitle tracks get distinguishable lang codes before
@@ -1125,6 +1145,31 @@ func (m *Manager) collectMiruroServers(ctx context.Context, anilistID string, ep
 	return out
 }
 
+// tryMiruro resolves one episode through the Miruro provider (strm.cx)
+// for explicit provider requests and the automatic fallback chain, where
+// it now leads the 2026-12-12 rerank. Mirrors collectMiruroServers:
+// provider owns probing/verification, manager adds dub subtitles and the
+// quality filter.
+func (m *Manager) tryMiruro(ctx context.Context, animeID int, episode int, lang, quality string) (*core.StreamResult, error) {
+	for _, prov := range m.providers {
+		mp, ok := prov.(*MiruroProvider)
+		if !ok {
+			continue
+		}
+		m.log.Info().Int("animeId", animeID).Int("episode", episode).Str("lang", lang).Msg("trying miruro")
+		source, err := mp.FindEpisodeSource(ctx, strconv.Itoa(animeID), episode, lang)
+		if err != nil {
+			return nil, fmt.Errorf("miruro failed: %w", err)
+		}
+		if source == nil || len(source.Sources) == 0 {
+			return nil, nil
+		}
+		source = m.withDubSubtitles(ctx, "miruro", lang, strconv.Itoa(animeID), episode, source)
+		return m.applyQualityFilter(source, quality), nil
+	}
+	return nil, fmt.Errorf("miruro provider not configured")
+}
+
 // collectNiNServers maps Supaplay (NiN) sources to the single "NiN" server.
 // The shipped URL is Supaplay's authless hls-proxy relay, probe-verified
 // before it can surface (a relay the probe cannot reach
@@ -1244,25 +1289,36 @@ func mergeDownloadLinks(primary, fallback []core.DownloadLink) []core.DownloadLi
 
 // serverVerdictRank maps a server's best per-source verification tag to a
 // comparable rank (proxy > direct > embed > dead).
-// providerPlayOrder is the operator's playback priority (2026-11-24;
-// Miruro inserted 2026-12-12 between Kaa and FlixCloud):
-// AniPM, Kaa, Miruro, FlixCloud, MegaPlay (megavid), AnV, AnimeX, then
-// every other provider. It is the PRIMARY sort key; the playback verdict
-// only breaks ties inside one provider, so a healthy provider can never
-// be demoted below a lower-priority one.
+// providerPlayOrder is the operator's playback priority (2026-12-12
+// rerank): Miruro first (no watermark), then AniPM, Kaa, FlixCloud,
+// Zoko, AnimeX, AnV, AniXo, NovusCloud, then MegaPlay (megavid) and
+// Anikoto. It is the PRIMARY sort key; the playback verdict only breaks
+// ties inside one provider, so a healthy provider can never be demoted
+// below a lower-priority one. Inside AnimeX the Hana server (nero)
+// always leads its provider tier (operator: "especially Hana") via the
+// +5 bonus in serverVerdictRank — smaller than the 100-point provider
+// spacing, larger than the 0-3 verdict spread.
 var providerPlayOrder = map[string]int{
-	"anipm":     60,
-	"kaa":       50,
-	"miruro":    45,
-	"flixcloud": 40,
-	"megavid":   30,
-	"anv":       20,
-	"animex":    10,
+	"miruro":     110,
+	"anipm":      100,
+	"kaa":        90,
+	"flixcloud":  80,
+	"zoko":       70,
+	"animex":     60,
+	"anv":        50,
+	"anixo":      40,
+	"novuscloud": 30,
+	"megavid":    20,
+	"anikoto":    10,
 }
 
 func serverVerdictRank(s core.Server) int {
 	if base, ok := providerPlayOrder[s.Provider]; ok {
-		return base*10 + playbackVerdictRank(s)
+		rank := base*10 + playbackVerdictRank(s)
+		if s.Provider == "animex" && s.Name == "Hana" {
+			rank += 5
+		}
+		return rank
 	}
 	return playbackVerdictRank(s)
 }

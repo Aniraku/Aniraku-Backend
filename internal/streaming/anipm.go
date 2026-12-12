@@ -402,8 +402,20 @@ type anipmBootstrap struct {
 }
 
 // anipmBackupEmbed is one backup server offer from the bootstrap.
+// Current shape (2026-12-12, verified against the site's own JS bundle):
+// when available it carries direct.stream — a signed embed.settlar.io
+// /backup/v1/stream?t=v1.<seg>.<seg> URL whose JSON payload holds the
+// master playlist, subtitle tracks and skip chapters. The legacy
+// source/selection/embedUrl fields are kept for older bootstrap shapes.
+// When nothing is offered upstream replies available:false with a reason
+// (the common case today: probed 2026-12-12 from two egresses, every
+// sampled title/episode on both anilist and settlar bootstrap paths).
 type anipmBackupEmbed struct {
 	Available bool   `json:"available"`
+	Reason    string `json:"reason"`
+	Direct    struct {
+		Stream string `json:"stream"`
+	} `json:"direct"`
 	Source    string `json:"source"`
 	Kind      string `json:"kind"`
 	Selection string `json:"selection"`
@@ -602,14 +614,181 @@ func (p *AniPMProvider) FindEpisodeSource(ctx context.Context, anilistID string,
 	return sr, nil
 }
 
+// anipmBackupDirectJSON is the payload of a backup direct.stream URL
+// (embed.settlar.io/backup/v1/stream): the Daifuku master playlist, its
+// subtitle tracks and skip chapters. The site's player validates master
+// and track URLs against /backup/v1/h/…​.m3u8 and /backup/v1/v/…​.vtt
+// shapes on the embed origin; we mirror that host+path pinning.
+type anipmBackupDirectJSON struct {
+	Master string `json:"master"`
+	Tracks []struct {
+		URL     string `json:"url"`
+		Label   string `json:"label"`
+		Lang    string `json:"lang"`
+		Default bool   `json:"default"`
+	} `json:"tracks"`
+	Skip struct {
+		Intro *struct {
+			Start float64 `json:"start"`
+			End   float64 `json:"end"`
+		} `json:"intro"`
+		Outro *struct {
+			Start float64 `json:"start"`
+			End   float64 `json:"end"`
+		} `json:"outro"`
+	} `json:"skip"`
+}
+
+func anipmBackupSegOK(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// anipmBackupTokenOK mirrors the site's signed-token shape
+// (v1.<8-512 segment>.<43 segment>) for backup stream tokens.
+func anipmBackupTokenOK(t string) bool {
+	parts := strings.Split(t, ".")
+	if len(parts) != 3 || parts[0] != "v1" {
+		return false
+	}
+	return len(parts[1]) >= 8 && len(parts[1]) <= 512 && len(parts[2]) == 43 &&
+		anipmBackupSegOK(parts[1]) && anipmBackupSegOK(parts[2])
+}
+
+// anipmBackupPinnedURL validates a backup media URL the way the site
+// player does: pinned to the embed origin (p.embedBase host) under the
+// given /backup/v1/<kind>/ prefix with a .<seg>.<ext> tail.
+func (p *AniPMProvider) anipmBackupPinnedURL(raw, kind, ext string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.User != nil || u.Fragment != "" || u.RawQuery != "" {
+		return "", false
+	}
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return "", false
+	}
+	embedHost := ""
+	if eu, err := url.Parse(p.embedBase); err == nil {
+		embedHost = eu.Host
+	}
+	if embedHost == "" || !strings.EqualFold(u.Host, embedHost) {
+		return "", false
+	}
+	prefix := "/backup/v1/" + kind + "/"
+	if !strings.HasPrefix(u.Path, prefix) || !strings.HasSuffix(u.Path, "."+ext) {
+		return "", false
+	}
+	segs := strings.Split(strings.TrimSuffix(strings.TrimPrefix(u.Path, prefix), "."+ext), ".")
+	if len(segs) != 2 || len(segs[0]) < 16 || len(segs[1]) < 16 || len(segs[1]) > 64 ||
+		!anipmBackupSegOK(segs[0]) || !anipmBackupSegOK(segs[1]) {
+		return "", false
+	}
+	return u.String(), true
+}
+
+// fetchAnipmBackupDirect resolves a backup direct.stream URL to its JSON
+// payload (master + tracks), mirroring the site player's fetch: pinned
+// embed origin, single signed t parameter, short retry on 429/5xx.
+func (p *AniPMProvider) fetchAnipmBackupDirect(ctx context.Context, streamURL, referer string) (*anipmBackupDirectJSON, bool) {
+	u, err := url.Parse(strings.TrimSpace(streamURL))
+	if err != nil || u.User != nil || u.Fragment != "" || u.Path != "/backup/v1/stream" {
+		return nil, false
+	}
+	embedHost := ""
+	if eu, err := url.Parse(p.embedBase); err == nil {
+		embedHost = eu.Host
+	}
+	if embedHost == "" || !strings.EqualFold(u.Host, embedHost) {
+		return nil, false
+	}
+	q := u.Query()
+	if len(q) != 1 || len(q["t"]) != 1 || !anipmBackupTokenOK(q.Get("t")) {
+		return nil, false
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, false
+			case <-time.After(time.Duration(attempt) * 400 * time.Millisecond):
+			}
+		}
+		actx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		req, err := http.NewRequestWithContext(actx, http.MethodGet, streamURL, nil)
+		if err != nil {
+			cancel()
+			return nil, false
+		}
+		req.Header.Set("User-Agent", anipmUserAgent)
+		if referer != "" {
+			req.Header.Set("Referer", referer)
+		}
+		req.Header.Set("Origin", p.base)
+		resp, err := p.client.Do(req)
+		if err != nil {
+			cancel()
+			continue
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		status := resp.StatusCode
+		resp.Body.Close()
+		cancel()
+		if rerr != nil {
+			continue
+		}
+		if status == http.StatusTooManyRequests || status >= 500 {
+			continue
+		}
+		if status != http.StatusOK {
+			return nil, false
+		}
+		var out anipmBackupDirectJSON
+		if err := json.Unmarshal(body, &out); err != nil {
+			return nil, false
+		}
+		return &out, true
+	}
+	return nil, false
+}
+
 // resolveBackupSource turns the bootstrap's backupEmbed into a second
 // playable source (the site's Daifuku tab). Lenient by design: returns
 // ok=false for the common unavailable case.
 func (p *AniPMProvider) resolveBackupSource(ctx context.Context, backup anipmBackupEmbed, referer string) (core.Source, bool) {
 	if !backup.Available {
+		p.log.Debug().Str("reason", backup.Reason).Msg("anipm: backup unavailable")
 		return core.Source{}, false
 	}
-	master := strings.TrimSpace(backup.Source)
+	var subs []core.Subtitle
+	master := ""
+	if stream := strings.TrimSpace(backup.Direct.Stream); stream != "" {
+		// Current shape: direct.stream -> JSON {master, tracks, skip}.
+		direct, ok := p.fetchAnipmBackupDirect(ctx, stream, referer)
+		if !ok {
+			p.log.Debug().Msg("anipm: backup direct stream fetch failed")
+			return core.Source{}, false
+		}
+		m, ok := p.anipmBackupPinnedURL(direct.Master, "h", "m3u8")
+		if !ok {
+			p.log.Debug().Msg("anipm: backup master URL failed pinning")
+			return core.Source{}, false
+		}
+		master = m
+		for _, tr := range direct.Tracks {
+			if tu, ok := p.anipmBackupPinnedURL(tr.URL, "v", "vtt"); ok {
+				subs = append(subs, buildSubtitle(tu, tr.Lang, tr.Label, ""))
+			}
+		}
+	} else {
+		master = strings.TrimSpace(backup.Source)
+	}
 	if master == "" && backup.Selection != "" {
 		// Same settlar session chain as the core embed, just with the
 		// backup's own selection token.
@@ -654,6 +833,7 @@ func (p *AniPMProvider) resolveBackupSource(ctx context.Context, backup anipmBac
 		Type:         typ,
 		Quality:      "auto",
 		Verification: "proxy",
+		Subtitles:    subs,
 	}, true
 }
 

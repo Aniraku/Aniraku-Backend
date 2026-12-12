@@ -45,7 +45,8 @@ func newAniPMFixture(t *testing.T) *anipmFixture {
 			fmt.Fprint(w, `{"availability":{"sub":false,"dub":true},"settlarSelection":"SEL-1"}`)
 			return
 		}
-		fmt.Fprint(w, `{"availability":{"sub":true,"dub":true},"settlarSelection":"SEL-2"}`)
+		stream := base + "/backup/v1/stream?t=v1." + strings.Repeat("A", 16) + "." + strings.Repeat("B", 43)
+		fmt.Fprintf(w, `{"availability":{"sub":true,"dub":true},"settlarSelection":"SEL-2","backupEmbed":{"available":true,"episode":2,"language":"sub","direct":{"stream":%q},"telemetry":{"token":"T"}}}`, stream)
 	})
 	mux.HandleFunc("/api/anime/settlar/session", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -75,6 +76,20 @@ func newAniPMFixture(t *testing.T) *anipmFixture {
 	})
 	mux.HandleFunc("/m/seg.ts", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte{0x47, 0x40, 0x00, 0x10})
+	})
+	mux.HandleFunc("/backup/v1/stream", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		master := base + "/backup/v1/h/" + strings.Repeat("C", 22) + "." + strings.Repeat("D", 22) + ".m3u8"
+		track := base + "/backup/v1/v/" + strings.Repeat("E", 22) + "." + strings.Repeat("F", 22) + ".vtt"
+		fmt.Fprintf(w, `{"master":%q,"tracks":[{"url":%q,"label":"English","lang":"en","default":true}],"skip":{"intro":{"start":5,"end":60},"outro":{"start":1200,"end":1300}}}`,
+			master, track)
+	})
+	mux.HandleFunc("/backup/v1/h/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "media.m3u8") {
+			fmt.Fprint(w, "#EXTM3U\n#EXTINF:10,\nseg.ts\n")
+			return
+		}
+		fmt.Fprintf(w, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n%s/backup/v1/h/media.m3u8\n", base)
 	})
 	srv := httptest.NewServer(mux)
 	base = srv.URL
@@ -147,5 +162,39 @@ func TestAniPMBadAnilistID(t *testing.T) {
 	defer cancel()
 	if _, err := p.FindEpisodeSource(ctx, "xx", 1, "dub"); err == nil {
 		t.Fatal("want error for bad anilist id")
+	}
+}
+
+// Daifuku: when the bootstrap offers backupEmbed.available with a
+// direct.stream signed URL, the backup JSON (master + pinned tracks)
+// becomes the second source named Daifuku. This is the shape the site
+// player consumes today (2026-12-12); the old source/selection fields
+// alone never surfaced a server for it.
+func TestAniPMBackupDirectStream(t *testing.T) {
+	f := newAniPMFixture(t)
+	p := newAniPMTestProvider(f)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	sr, err := p.FindEpisodeSource(ctx, "7", 2, "sub")
+	if err != nil {
+		t.Fatalf("FindEpisodeSource: %v", err)
+	}
+	if sr == nil || len(sr.Sources) != 2 {
+		t.Fatalf("want 2 sources (Warabi + Daifuku), got %+v", sr)
+	}
+	if len(sr.ServerNames) != 2 || sr.ServerNames[0] != "Warabi" || sr.ServerNames[1] != "Daifuku" {
+		t.Errorf("ServerNames = %v, want [Warabi Daifuku]", sr.ServerNames)
+	}
+	backup := sr.Sources[1]
+	wantMaster := "/backup/v1/h/" + strings.Repeat("C", 22) + "." + strings.Repeat("D", 22) + ".m3u8"
+	if !strings.HasSuffix(backup.URL, wantMaster) {
+		t.Errorf("backup URL = %q, want suffix %q", backup.URL, wantMaster)
+	}
+	if backup.Type != "hls" || backup.Verification != "proxy" {
+		t.Errorf("backup meta = type %q verification %q", backup.Type, backup.Verification)
+	}
+	if len(backup.Subtitles) != 1 || backup.Subtitles[0].Lang != "en" {
+		t.Errorf("backup subtitles = %+v, want 1 English track from direct JSON", backup.Subtitles)
 	}
 }
