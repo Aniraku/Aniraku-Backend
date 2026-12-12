@@ -730,7 +730,10 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 		// {"aniwaves", nil, m.collectAniWavesServers, !hentai}, // disabled (2026-11-05, operator): its edges hang to the collector budget (12s stalls, breaker strikes 6-9) and the operator dropped it from the lineup
 
 		{"megavid", nil, m.collectMegaVidServers, !hentai},
-		{"zenbu", nil, m.collectZenbuServers, !hentai},
+		// zenbu removed from the lineup (2026-12-12): its megadown index
+		// CF-blocks every server-side client class (403 for curl/Go/
+		// impersonated browsers from datacenter AND residential egress);
+		// megavid covers the same MegaPlay library through its own route.
 		// mkissa removed (2026-11-21, operator): deleted from the lineup.
 		{"novuscloud", nil, m.collectNovuscloudServers, !hentai},
 		{"anv", nil, m.collectAnvServers, !hentai},
@@ -909,7 +912,7 @@ func (m *Manager) finishServerFanOut(ctx context.Context, cacheKey serverRequest
 	// priority as the primary sort key, so this order is what the player
 	// sees even when verdicts differ.
 	allServers := pools["anipm"]
-	for _, pool := range [][]core.Server{pools["kaa"], pools["miruro"], pools["flixcloud"], mvServers, pools["anv"], pools["animex"], pools["anikoto"], zkServers, nnServers, pools["animegg"], pools["aniwaves"], pools["zenbu"], pools["novuscloud"], pools["anixo"]} {
+	for _, pool := range [][]core.Server{pools["kaa"], pools["miruro"], pools["flixcloud"], mvServers, pools["anv"], pools["animex"], pools["anikoto"], zkServers, nnServers, pools["animegg"], pools["aniwaves"], pools["novuscloud"], pools["anixo"]} {
 		allServers = append(allServers, pool...)
 	}
 	// Same-language subtitle tracks get distinguishable lang codes before

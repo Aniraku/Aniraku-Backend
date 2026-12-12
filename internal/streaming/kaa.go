@@ -101,6 +101,18 @@ type KaaProvider struct {
 	slugs    map[int]*kaaSlugEntry
 	bgWarm   map[string]bool
 	resolved map[kaaResolveKey]*kaaResolvedEntry
+
+	// Probe load-shedding (2026-12-12): krussdomi rate-limits this egress
+	// (HTTP 429 + Retry-After ~318s on master fetches). Probing every
+	// round during a window only deepens the limit, so failures are
+	// negative-cached per master URL (60s) and a 429 installs a
+	// per-host cooldown honored by every later probe (fast-fail, no
+	// upstream call) until it lapses; the resolve cache + stability
+	// last-good carry playback meanwhile.
+	probeMu       sync.Mutex
+	probeFail     map[string]time.Time
+	hostCooldown  map[string]time.Time
+	kaCooldownSet bool
 }
 
 type kaaSlugEntry struct {
@@ -176,12 +188,14 @@ func NewKaaProvider(log zerolog.Logger, kaaBase, anilistURL string) *KaaProvider
 		// same hosts answered in under a second while the Go client sat
 		// out its full budget on a keep-alive). kaa fetches are few per
 		// round, so per-request dials cost ~30ms and buy reliable reads.
-		client:     kaaFreshConnClient(),
-		kaaBase:    strings.TrimRight(kaaBase, "/"),
-		anilistURL: anilistURL,
-		slugs:      make(map[int]*kaaSlugEntry),
-		bgWarm:     make(map[string]bool),
-		resolved:   make(map[kaaResolveKey]*kaaResolvedEntry),
+		client:       kaaFreshConnClient(),
+		kaaBase:      strings.TrimRight(kaaBase, "/"),
+		anilistURL:   anilistURL,
+		slugs:        make(map[int]*kaaSlugEntry),
+		bgWarm:       make(map[string]bool),
+		resolved:     make(map[kaaResolveKey]*kaaResolvedEntry),
+		probeFail:    make(map[string]time.Time),
+		hostCooldown: make(map[string]time.Time),
 	}
 }
 
@@ -1023,7 +1037,80 @@ type kaaVariant struct {
 // NEXT player's surviving probe use the freed time.
 const kaaProbeFetchTimeout = 6 * time.Second
 
+func (p *KaaProvider) hostCooldownUntil(host string) time.Time {
+	p.probeMu.Lock()
+	defer p.probeMu.Unlock()
+	return p.hostCooldown[host]
+}
+
+func (p *KaaProvider) setHostCooldown(host string, until time.Time) {
+	p.probeMu.Lock()
+	defer p.probeMu.Unlock()
+	if p.hostCooldown == nil {
+		p.hostCooldown = make(map[string]time.Time)
+	}
+	if cur := p.hostCooldown[host]; until.After(cur) {
+		p.hostCooldown[host] = until
+		p.kaCooldownSet = true
+		p.log.Debug().Str("host", host).Dur("cooldown", time.Until(until)).
+			Msg("kaa: krussdomi rate-limit cooldown installed")
+	}
+}
+
+// parseRetryAfter parses a Retry-After header (delta-seconds or HTTP-date).
+func parseKaaRetryAfter(v string) time.Duration {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(v); err == nil {
+		if secs < 0 {
+			return 0
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+// probeKaaMaster is the cached/cooldown-aware wrapper: fast-fails with
+// NO upstream call while the host is in rate-limit cooldown or this
+// master is negative-cached, otherwise delegates to the full probe.
 func (p *KaaProvider) probeKaaMaster(ctx context.Context, master string) ([]kaaVariant, bool) {
+	host := ""
+	if u, err := url.Parse(master); err == nil {
+		host = u.Hostname()
+	}
+	if until := p.hostCooldownUntil(host); time.Until(until) > 0 {
+		return nil, false
+	}
+	p.probeMu.Lock()
+	if until, ok := p.probeFail[master]; ok && time.Now().Before(until) {
+		p.probeMu.Unlock()
+		return nil, false
+	}
+	p.probeMu.Unlock()
+	vars, ok := p.probeKaaMasterInner(ctx, master)
+	if !ok && time.Until(p.hostCooldownUntil(host)) <= 0 {
+		// Negative-cache ordinary failures (404/timeout/5xx) for 60s so
+		// failing rounds stop re-hammering the same master. Rate-limit
+		// failures skip this: the host cooldown installed by the 429
+		// already governs the retry window (and outlasts 60s).
+		p.probeMu.Lock()
+		if p.probeFail == nil {
+			p.probeFail = make(map[string]time.Time)
+		}
+		p.probeFail[master] = time.Now().Add(60 * time.Second)
+		p.probeMu.Unlock()
+	}
+	return vars, ok
+}
+
+func (p *KaaProvider) probeKaaMasterInner(ctx context.Context, master string) ([]kaaVariant, bool) {
 	fetch := func(rawURL string, limit int64, timeout time.Duration) ([]byte, bool) {
 		cctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
@@ -1039,6 +1126,24 @@ func (p *KaaProvider) probeKaaMaster(ctx context.Context, master string) ([]kaaV
 			return nil, false
 		}
 		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusTooManyRequests {
+			// Honor the upstream cooldown instead of re-hammering:
+			// install it per-host and fail this probe fast. Later
+			// rounds (and the detached bg retry) succeed the moment
+			// the window lapses.
+			cool := parseKaaRetryAfter(resp.Header.Get("Retry-After"))
+			if cool < 5*time.Second {
+				cool = 30 * time.Second
+			}
+			if cool > 10*time.Minute {
+				cool = 10 * time.Minute
+			}
+			if u, perr := url.Parse(rawURL); perr == nil {
+				p.setHostCooldown(u.Hostname(), time.Now().Add(cool))
+			}
+			io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			return nil, false
+		}
 		if resp.StatusCode != http.StatusOK {
 			return nil, false
 		}

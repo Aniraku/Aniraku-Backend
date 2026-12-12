@@ -422,3 +422,87 @@ func TestKaaParseVariants(t *testing.T) {
 		t.Fatalf("relative not resolved: %q", got[0].url)
 	}
 }
+
+// Krussdomi rate-limit handling (2026-12-12): a 429 with Retry-After
+// installs a per-host cooldown; probes during the window fast-fail with
+// NO upstream call, and succeed again once it lapses. Non-429 probe
+// failures are negative-cached per master URL.
+func TestKaaProbeHonorsRateLimitCooldown(t *testing.T) {
+	hits := 0
+	mux := http.NewServeMux()
+	var srv *httptest.Server
+	mux.HandleFunc("/manifest/x/master.m3u8", func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if hits == 1 {
+			w.Header().Set("Retry-After", "30")
+			w.WriteHeader(http.StatusTooManyRequests)
+			fmt.Fprint(w, `{"error":"rate limit exceeded"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		fmt.Fprint(w, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720\nv.m3u8\n")
+	})
+	mux.HandleFunc("/manifest/x/v.m3u8", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		fmt.Fprint(w, "#EXTM3U\n#EXTINF:6.0,\nseg0.ts\n")
+	})
+	mux.HandleFunc("/manifest/x/seg0.ts", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte{0x47, 0x40, 0x11, 0x10, 0x00, 0x00, 0xb0, 0x0d})
+	})
+	srv = httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	p := NewKaaProvider(zerolog.Nop(), srv.URL, "")
+	p.client = srv.Client()
+	master := srv.URL + "/manifest/x/master.m3u8"
+	ctx := context.Background()
+
+	if _, ok := p.probeKaaMaster(ctx, master); ok {
+		t.Fatal("first probe (429) must fail")
+	}
+	if hits != 1 {
+		t.Fatalf("expected 1 upstream hit, got %d", hits)
+	}
+	// During cooldown: fast-fail with no upstream call.
+	if _, ok := p.probeKaaMaster(ctx, master); ok {
+		t.Fatal("probe during cooldown must fail")
+	}
+	if hits != 1 {
+		t.Fatalf("cooldown probe must not hit upstream, hits=%d", hits)
+	}
+	// After cooldown lapses (simulate by expiring it), probe succeeds.
+	p.probeMu.Lock()
+	for h := range p.hostCooldown {
+		p.hostCooldown[h] = time.Now().Add(-time.Second)
+	}
+	p.probeMu.Unlock()
+	vars, ok := p.probeKaaMaster(ctx, master)
+	if !ok || len(vars) == 0 {
+		t.Fatalf("probe after cooldown must succeed, ok=%v vars=%v", ok, vars)
+	}
+	if hits != 2 {
+		t.Fatalf("expected 2 upstream hits after recovery, got %d", hits)
+	}
+}
+
+func TestKaaProbeNegativeCache(t *testing.T) {
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+	p := NewKaaProvider(zerolog.Nop(), srv.URL, "")
+	p.client = srv.Client()
+	master := srv.URL + "/manifest/y/master.m3u8"
+	ctx := context.Background()
+	if _, ok := p.probeKaaMaster(ctx, master); ok {
+		t.Fatal("404 probe must fail")
+	}
+	if _, ok := p.probeKaaMaster(ctx, master); ok {
+		t.Fatal("negative-cached probe must fail")
+	}
+	if hits != 1 {
+		t.Fatalf("negative cache must suppress repeat upstream hits, got %d", hits)
+	}
+}
