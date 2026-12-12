@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -17,7 +18,10 @@ import (
 	"github.com/Aniraku/Aniraku-Backend/internal/api/middleware"
 
 	"github.com/Aniraku/Aniraku-Backend/internal/core"
+	"github.com/Aniraku/Aniraku-Backend/internal/netguard"
 	"github.com/Aniraku/Aniraku-Backend/internal/streaming"
+	"github.com/rs/zerolog"
+	"golang.org/x/net/proxy"
 )
 
 func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
@@ -1235,6 +1239,99 @@ func mustQueryUnescape(name string) string {
 	return name
 }
 
+// flixSegmentSuffixes are FlixCloud's rotating segment-CDN host families
+// (all observed refusing datacenter egress while serving residential IPs).
+var flixSegmentSuffixes = []string{
+	"lostdreamland.cc", "shadowcdn.top", "polarcdn.top", "frostcdn.top",
+	"yondercdn.space", "shivercdn.top", "glintcdn.top",
+}
+
+// isFlixSegmentURL reports whether a URL belongs to a FlixCloud segment
+// CDN (the vault-* host family rotates, hence the prefix rule).
+func isFlixSegmentURL(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if strings.HasPrefix(host, "vault-") {
+		return true
+	}
+	for _, sfx := range flixSegmentSuffixes {
+		if host == sfx || strings.HasSuffix(host, "."+sfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func dialContextOf(d proxy.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if cd, ok := d.(proxy.ContextDialer); ok {
+		return cd.DialContext
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		type dialRes struct {
+			conn net.Conn
+			err  error
+		}
+		ch := make(chan dialRes, 1)
+		go func() {
+			c, err := d.Dial(network, addr)
+			ch <- dialRes{c, err}
+		}()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case r := <-ch:
+			return r.conn, r.err
+		}
+	}
+}
+
+// buildSegmentProxyClient builds the egress client for FlixCloud segment
+// fetches from ANIRAKU_SEGMENT_PROXY (socks5:// or http(s):// URL, pulsar
+// credentials stripped from logs). Nil when unset/unsupported: segment
+// fetches then use the normal direct chain (and the playlist rewriter
+// leaves flixcloud segments browser-direct, see megaSegmentHost).
+func buildSegmentProxyClient(raw string, log zerolog.Logger) *http.Client {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		log.Warn().Err(err).Msg("segment proxy: invalid ANIRAKU_SEGMENT_PROXY, ignoring")
+		return nil
+	}
+	tr := &http.Transport{
+		MaxIdleConnsPerHost:   60,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+	switch u.Scheme {
+	case "http", "https":
+		tr.Proxy = http.ProxyURL(u)
+		tr.DialContext = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	case "socks5", "socks5h":
+		var auth *proxy.Auth
+		if u.User != nil {
+			pw, _ := u.User.Password()
+			auth = &proxy.Auth{User: u.User.Username(), Password: pw}
+		}
+		dialer, derr := proxy.SOCKS5("tcp", u.Host, auth, &net.Dialer{Timeout: 30 * time.Second})
+		if derr != nil {
+			log.Warn().Err(derr).Msg("segment proxy: SOCKS5 dialer build failed, ignoring")
+			return nil
+		}
+		tr.DialContext = dialContextOf(dialer)
+	default:
+		log.Warn().Str("scheme", u.Scheme).Msg("segment proxy: unsupported scheme, ignoring")
+		return nil
+	}
+	log.Info().Str("scheme", u.Scheme).Str("host", u.Host).Msg("segment proxy configured for flixcloud segment hosts")
+	return &http.Client{Transport: tr, CheckRedirect: netguard.NoRedirects}
+}
+
 func (h *Handlers) doRequest(req *http.Request, https bool) (*http.Response, error) {
 	// The uTLS fingerprinting chain (h2 → h1 → native Go TLS) exists to get
 	// past CDN bot detection. Every transport dials through baseDialer, whose
@@ -1243,6 +1340,26 @@ func (h *Handlers) doRequest(req *http.Request, https bool) (*http.Response, err
 	// follows redirects at all (noRedirects).
 	if !https {
 		return h.proxyHTTPClient.Do(req)
+	}
+
+	// FlixCloud segment CDNs refuse this VPS's datacenter egress (403/404
+	// verified 2026-12-12 across curl/Go/python/Chrome-fingerprint fetches)
+	// while serving residential IPs. When ANIRAKU_SEGMENT_PROXY is set,
+	// segment fetches ride that egress (residential proxy or tunnel);
+	// on any failure fall through to the normal direct chain.
+	if h.segmentProxyClient != nil && isFlixSegmentURL(req.URL) {
+		resp, err := h.segmentProxyClient.Do(req)
+		if err == nil && resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusTooManyRequests {
+			return resp, nil
+		}
+		status := 0
+		if err == nil {
+			status = resp.StatusCode
+			io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+		}
+		h.log.Debug().Err(err).Int("status", status).Str("host", req.URL.Host).
+			Msg("segment proxy fetch failed, falling back to direct egress")
 	}
 
 	// A Cloudflare 403 challenge is a *successful* HTTP response, so a
@@ -1478,10 +1595,19 @@ func (h *Handlers) rewriteHLSPlaylist(content, baseURL, headersJSON, proxyBase, 
 		if err != nil {
 			return false
 		}
-		h := strings.ToLower(p.Hostname())
-		if strings.HasSuffix(h, "tiktokcdn.com") || strings.HasSuffix(h, "ipstatp.com") ||
-			strings.HasSuffix(h, "ibyteimg.com") || h == "yoot.akirax.buzz" ||
-			strings.HasSuffix(h, "lostdreamland.cc") || strings.HasSuffix(h, "shadowcdn.top") {
+		host := strings.ToLower(p.Hostname())
+		if strings.HasSuffix(host, "tiktokcdn.com") || strings.HasSuffix(host, "ipstatp.com") ||
+			strings.HasSuffix(host, "ibyteimg.com") || host == "yoot.akirax.buzz" {
+			return true
+		}
+		// FlixCloud segment CDNs: browser-direct only while no segment
+		// egress proxy is configured. With ANIRAKU_SEGMENT_PROXY set the
+		// segments are sealed and fetched server-side through that egress
+		// (correct Referer + working IP), which serves every client.
+		if h.segmentProxyClient != nil {
+			return false
+		}
+		if strings.HasSuffix(host, "lostdreamland.cc") || strings.HasSuffix(host, "shadowcdn.top") {
 			return true
 		}
 		// FlixCloud segment rotation guard: playlists served from

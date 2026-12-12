@@ -1,6 +1,8 @@
 package v1
 
 import (
+	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -35,5 +37,52 @@ func TestRewriteFlixcloudSegmentsGoDirect(t *testing.T) {
 	}
 	if strings.Contains(out, `URI="key.bin"`) {
 		t.Errorf("key URI must be rewritten to a proxied child:\n%s", out)
+	}
+}
+
+// With a segment egress proxy configured, flixcloud segments stay sealed
+// (proxied) so doRequest fetches them server-side through that egress
+// with the correct Referer for every client.
+func TestRewriteFlixcloudSegmentsProxiedWithSegmentEgress(t *testing.T) {
+	h := &Handlers{segmentProxyClient: &http.Client{}}
+	in := "#EXTM3U\n" +
+		"#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x1234\n" +
+		"#EXT-X-TARGETDURATION:6\n" +
+		"#EXTINF:6.0,\nhttps://vault-99.shadowcdn.top/_v7/f019580e-5daa-474f-90a2-8e3d4f07f0ef/seg-0-f1-v1-a0.png\n" +
+		"#EXTINF:6.0,\nhttps://lostdreamland.cc/v1/38ad8765-297a-4d30-bf8b-9c9b8c336224/seg-1-f1-v1-a0.webp\n"
+	out := h.rewriteHLSPlaylist(in, "https://fetch10.flixcloud.cc/_v7/tok/video.m3u8", `{"Referer":"https://flixcloud.cc/"}`, "https://api.test", "")
+	for _, bad := range []string{
+		"https://vault-99.shadowcdn.top/_v7/f019580e-5daa-474f-90a2-8e3d4f07f0ef/seg-0-f1-v1-a0.png",
+		"https://lostdreamland.cc/v1/38ad8765-297a-4d30-bf8b-9c9b8c336224/seg-1-f1-v1-a0.webp",
+	} {
+		if strings.Contains(out, bad) {
+			t.Errorf("segment must be sealed (proxied) when segment egress is configured: %s\nout:\n%s", bad, out)
+		}
+	}
+	if !strings.Contains(out, "/api/v1/proxy?") {
+		t.Errorf("segments must route through the proxy when segment egress is configured:\n%s", out)
+	}
+}
+
+func TestIsFlixSegmentURL(t *testing.T) {
+	for _, tc := range []struct {
+		u    string
+		want bool
+	}{
+		{"https://lostdreamland.cc/v1/x/seg-0.png", true},
+		{"https://vault-99.shadowcdn.top/_v7/x/seg-0.png", true},
+		{"https://vault-98.polarcdn.top/v1/x/seg-0.png", true},
+		{"https://vault-96.yondercdn.space/v1/x/seg-0.png", true},
+		{"https://fetch10.flixcloud.cc/_v7/tok/video.m3u8", false},
+		{"https://media.settlar.io/v1/object/v3.x.y/a.ts", false},
+		{"https://flixcloud.cc/e/abc", false},
+	} {
+		u, err := url.Parse(tc.u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := isFlixSegmentURL(u); got != tc.want {
+			t.Errorf("isFlixSegmentURL(%s) = %v, want %v", tc.u, got, tc.want)
+		}
 	}
 }

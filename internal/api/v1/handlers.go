@@ -50,7 +50,11 @@ type Handlers struct {
 	proxyHTTPClient   *http.Client
 	proxyGoTLSClient  *http.Client
 	proxyGoTLS4Client *http.Client
-	keyCache          sync.Map
+	// segmentProxyClient fetches FlixCloud segment-CDN objects through an
+	// operator-configured egress (ANIRAKU_SEGMENT_PROXY) when set; nil =
+	// direct VPS egress (segment CDNs currently refuse it, see proxy.go).
+	segmentProxyClient *http.Client
+	keyCache           sync.Map
 	// Browse/trending cache with TTL
 	browseCache    sync.Map
 	browseCacheTTL time.Duration
@@ -210,6 +214,7 @@ func NewHandlers(cfg *config.Config, log zerolog.Logger) *Handlers {
 	if !proxyLinkInit(os.Getenv("PROXY_LINK_KEY")) {
 		h.log.Warn().Msg("PROXY_LINK_KEY invalid or unset, opaque links disabled")
 	}
+	h.segmentProxyClient = buildSegmentProxyClient(os.Getenv("ANIRAKU_SEGMENT_PROXY"), h.log)
 	h.anilistCircuit = newCircuitBreaker()
 
 	// AnikotoTV resolves directly from megaplay.buzz (AniList/MAL-keyed);
