@@ -1052,7 +1052,7 @@ func (h *Handlers) serveRewrittenPlaylist(w http.ResponseWriter, r *http.Request
 	// emitting that address makes a remote browser request 127.0.0.1 on its
 	// own machine.
 	proxyBase := requestPublicBaseURL(r)
-	rewritten := h.rewriteHLSPlaylist(string(raw), decodedURL, headersJSON, proxyBase, al)
+	rewritten := h.rewriteHLSPlaylist(string(raw), decodedURL, headersJSON, proxyBase, al, clientCanDirectSegments(r))
 	if len(rewritten) < 1500 {
 		h.log.Debug().Str("playlist_body", rewritten).Str("proxy_url", decodedURL).Msg("rewritten HLS playlist")
 	} else {
@@ -1499,7 +1499,24 @@ func applyProxyQueryHeaders(req *http.Request, headersJSON string) {
 	}
 }
 
-func (h *Handlers) rewriteHLSPlaylist(content, baseURL, headersJSON, proxyBase, al string) string {
+// clientCanDirectSegments reports whether this client can set a Referer
+// header on segment requests (native players apply source headers to every
+// request; browsers cannot override Referer). Capability signal: the
+// playlist request itself carries the flixcloud Referer (native players
+// send source headers on the master fetch too), or a native-player UA.
+func clientCanDirectSegments(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if strings.Contains(r.Header.Get("Referer"), "flixcloud.cc") {
+		return true
+	}
+	ua := r.UserAgent()
+	return strings.Contains(ua, "ExoPlayer") || strings.Contains(ua, "AppleCoreMedia")
+}
+
+func (h *Handlers) rewriteHLSPlaylist(content, baseURL, headersJSON, proxyBase, al string, segDirectOpt ...bool) string {
+	segDirect := len(segDirectOpt) > 0 && segDirectOpt[0]
 	// Strip the wrong track from dual-audio masters BEFORE any URI rewriting:
 	// dropped lines never get proxied, and the raw master keeps both
 	// renditions available for the other language's request (see
@@ -1611,10 +1628,12 @@ func (h *Handlers) rewriteHLSPlaylist(content, baseURL, headersJSON, proxyBase, 
 			return true
 		}
 		// FlixCloud segment CDNs: browser-direct only while no segment
-		// egress proxy is configured. With ANIRAKU_SEGMENT_PROXY set the
-		// segments are sealed and fetched server-side through that egress
-		// (correct Referer + working IP), which serves every client.
-		if h.segmentProxyClient != nil {
+		// egress proxy is configured, or when this client can set its
+		// own Referer (native players: segDirect). With
+		// ANIRAKU_SEGMENT_PROXY set and a browser client, segments are
+		// sealed and fetched server-side through that egress (correct
+		// Referer + working IP), which serves every client.
+		if h.segmentProxyClient != nil && !segDirect {
 			return false
 		}
 		if strings.HasSuffix(host, "lostdreamland.cc") || strings.HasSuffix(host, "shadowcdn.top") {

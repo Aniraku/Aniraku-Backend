@@ -86,3 +86,19 @@ func TestIsFlixSegmentURL(t *testing.T) {
 		}
 	}
 }
+
+// Native players (segDirect) keep absolute segment URLs even with a
+// segment egress configured -- they set their own Referer from the source
+// headers and fetch from the device IP, so the metered egress is not
+// burned for app traffic.
+func TestRewriteFlixcloudSegmentsDirectForNativeClient(t *testing.T) {
+	h := &Handlers{segmentProxyClient: &http.Client{}}
+	in := "#EXTM3U\n" +
+		"#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x1234\n" +
+		"#EXT-X-TARGETDURATION:6\n" +
+		"#EXTINF:6.0,\nhttps://vault-99.shadowcdn.top/_v7/f019580e-5daa-474f-90a2-8e3d4f07f0ef/seg-0-f1-v1-a0.png\n"
+	out := h.rewriteHLSPlaylist(in, "https://fetch10.flixcloud.cc/_v7/tok/video.m3u8", `{"Referer":"https://flixcloud.cc/"}`, "https://api.test", "", true)
+	if !strings.Contains(out, "https://vault-99.shadowcdn.top/_v7/f019580e-5daa-474f-90a2-8e3d4f07f0ef/seg-0-f1-v1-a0.png") {
+		t.Errorf("native client segments must stay absolute:\n%s", out)
+	}
+}
