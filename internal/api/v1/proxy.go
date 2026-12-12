@@ -1328,7 +1328,17 @@ func buildSegmentProxyClient(raw string, log zerolog.Logger) *http.Client {
 		log.Warn().Str("scheme", u.Scheme).Msg("segment proxy: unsupported scheme, ignoring")
 		return nil
 	}
-	log.Info().Str("scheme", u.Scheme).Str("host", u.Host).Msg("segment proxy configured for flixcloud segment hosts")
+	// Log only scheme + registrable suffix: residential-proxy URLs often
+	// embed the credential in the subdomain itself, which must never land
+	// in journald.
+	hostLog := u.Hostname()
+	if parts := strings.Split(hostLog, "."); len(parts) > 2 {
+		hostLog = "." + strings.Join(parts[len(parts)-2:], ".")
+	}
+	if port := u.Port(); port != "" {
+		hostLog += ":" + port
+	}
+	log.Info().Str("scheme", u.Scheme).Str("host", hostLog).Msg("segment proxy configured for flixcloud segment hosts")
 	return &http.Client{Transport: tr, CheckRedirect: netguard.NoRedirects}
 }
 
