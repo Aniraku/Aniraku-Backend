@@ -1474,11 +1474,31 @@ func (h *Handlers) rewriteHLSPlaylist(content, baseURL, headersJSON, proxyBase, 
 	// the browser (they need no auth or cookies). Keys/playlists stay
 	// proxied (fetch9/fetch10 accept the VPS).
 	megaSegmentHost := func(u string) bool {
-		if p, err := url.Parse(u); err == nil {
-			h := strings.ToLower(p.Hostname())
-			return strings.HasSuffix(h, "tiktokcdn.com") || strings.HasSuffix(h, "ipstatp.com") ||
-				strings.HasSuffix(h, "ibyteimg.com") || h == "yoot.akirax.buzz" ||
-				strings.HasSuffix(h, "lostdreamland.cc")
+		p, err := url.Parse(u)
+		if err != nil {
+			return false
+		}
+		h := strings.ToLower(p.Hostname())
+		if strings.HasSuffix(h, "tiktokcdn.com") || strings.HasSuffix(h, "ipstatp.com") ||
+			strings.HasSuffix(h, "ibyteimg.com") || h == "yoot.akirax.buzz" ||
+			strings.HasSuffix(h, "lostdreamland.cc") || strings.HasSuffix(h, "shadowcdn.top") {
+			return true
+		}
+		// FlixCloud segment rotation guard: playlists served from
+		// *.flixcloud.cc carry disguised segment objects (.png/.webp,
+		// /seg-<n>- paths) on a rotating cast of segment CDNs
+		// (lostdreamland.cc, vault-*.shadowcdn.top, vault-*.polarcdn.top,
+		// vault-*.frostcdn.top, ... -- all observed refusing datacenter
+		// egress with 403/404 while serving browsers). Segment-shaped
+		// URIs in a flixcloud-served playlist go browser-direct
+		// regardless of host; keys/playlists (fetch9/fetch10) stay proxied.
+		if pb, berr := url.Parse(baseURL); berr == nil &&
+			strings.HasSuffix(strings.ToLower(pb.Hostname()), "flixcloud.cc") {
+			pth := strings.ToLower(p.Path)
+			if strings.HasSuffix(pth, ".png") || strings.HasSuffix(pth, ".webp") ||
+				strings.Contains(pth, "/seg-") {
+				return true
+			}
 		}
 		return false
 	}
