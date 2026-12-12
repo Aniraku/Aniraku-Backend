@@ -1,6 +1,9 @@
 package v1
 
 import (
+	"net/http/httptest"
+
+	"github.com/rs/zerolog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -100,5 +103,38 @@ func TestRewriteFlixcloudSegmentsDirectForNativeClient(t *testing.T) {
 	out := h.rewriteHLSPlaylist(in, "https://fetch10.flixcloud.cc/_v7/tok/video.m3u8", `{"Referer":"https://flixcloud.cc/"}`, "https://api.test", "", true)
 	if !strings.Contains(out, "https://vault-99.shadowcdn.top/_v7/f019580e-5daa-474f-90a2-8e3d4f07f0ef/seg-0-f1-v1-a0.png") {
 		t.Errorf("native client segments must stay absolute:\n%s", out)
+	}
+}
+
+func TestSegmentRelayTransportRewrites(t *testing.T) {
+	var gotTarget, gotOrigin, gotKey string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotTarget = r.URL.Query().Get("u")
+		gotOrigin = r.Header.Get("Origin")
+		gotKey = r.Header.Get("X-Seg-Key")
+		w.Write([]byte("segment-bytes"))
+	}))
+	defer srv.Close()
+	client := buildSegmentRelayClient(srv.URL+"/seg", "s3cret", zerolog.Nop())
+	if client == nil {
+		t.Fatal("relay client nil")
+	}
+	orig := "https://lostdreamland.cc/v1/38ad8765-297a-4d30-bf8b-9c9b8c336224/seg-0-f1-v1-a0.png"
+	resp, err := client.Get(orig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if gotTarget != orig {
+		t.Errorf("relay target = %q, want %q", gotTarget, orig)
+	}
+	if gotOrigin != "https://aniraku.tech" {
+		t.Errorf("relay Origin = %q", gotOrigin)
+	}
+	if gotKey != "s3cret" {
+		t.Errorf("relay key header = %q", gotKey)
+	}
+	if client2 := buildSegmentRelayClient("::bad url", "", zerolog.Nop()); client2 != nil {
+		t.Error("invalid relay URL must yield nil client")
 	}
 }

@@ -1292,6 +1292,89 @@ func dialContextOf(d proxy.Dialer) func(ctx context.Context, network, addr strin
 // credentials stripped from logs). Nil when unset/unsupported: segment
 // fetches then use the normal direct chain (and the playlist rewriter
 // leaves flixcloud segments browser-direct, see megaSegmentHost).
+// segmentRelayTransport rewrites segment requests to a fetch-relay
+// endpoint (a Cloudflare Worker on the operator's own account, or a
+// registered public relay domain) whose egress is Cloudflare's network
+// rather than this VPS. Two wire shapes:
+//   - relay URL ending in "?" or "&": raw target appended (corsfix style)
+//   - otherwise: ?u=<query-escaped target> (own worker style)
+//
+// The Origin header is always set to the public site origin (corsfix
+// validates it server-side; our own worker ignores it). The secret key
+// header is only sent when configured.
+type segmentRelayTransport struct {
+	relay string
+	key   string
+	base  http.RoundTripper
+}
+
+func (t *segmentRelayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	sep := "?"
+	switch {
+	case strings.HasSuffix(t.relay, "?") || strings.HasSuffix(t.relay, "&"):
+		sep = ""
+	case strings.Contains(t.relay, "?"):
+		sep = "&"
+	}
+	target := req.URL.String()
+	var relayURL string
+	if sep == "" {
+		relayURL = t.relay + target
+	} else {
+		relayURL = t.relay + sep + "u=" + url.QueryEscape(target)
+	}
+	ru, err := url.Parse(relayURL)
+	if err != nil {
+		return nil, err
+	}
+	clone.URL = ru
+	clone.Host = ru.Host
+	clone.RequestURI = ""
+	if clone.Header == nil {
+		clone.Header = make(http.Header)
+	}
+	clone.Header.Set("Origin", "https://aniraku.tech")
+	if t.key != "" {
+		clone.Header.Set("X-Seg-Key", t.key)
+	}
+	return t.base.RoundTrip(clone)
+}
+
+// buildSegmentRelayClient builds the relay-backed segment client from
+// ANIRAKU_SEGMENT_RELAY_URL (+ optional ANIRAKU_SEGMENT_RELAY_KEY).
+// Returns nil when unset/invalid.
+func buildSegmentRelayClient(raw, key string, log zerolog.Logger) *http.Client {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		log.Warn().Err(err).Msg("segment relay: invalid ANIRAKU_SEGMENT_RELAY_URL, ignoring")
+		return nil
+	}
+	hostLog := u.Hostname()
+	if parts := strings.Split(hostLog, "."); len(parts) > 2 {
+		hostLog = "." + strings.Join(parts[len(parts)-2:], ".")
+	}
+	if port := u.Port(); port != "" {
+		hostLog += ":" + port
+	}
+	log.Info().Str("scheme", u.Scheme).Str("host", hostLog).Msg("segment relay configured for flixcloud segment hosts")
+	base := &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		MaxIdleConnsPerHost:   60,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+	return &http.Client{
+		Transport:     &segmentRelayTransport{relay: raw, key: strings.TrimSpace(key), base: base},
+		CheckRedirect: netguard.NoRedirects,
+	}
+}
+
 func buildSegmentProxyClient(raw string, log zerolog.Logger) *http.Client {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {

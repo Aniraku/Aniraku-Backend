@@ -214,7 +214,10 @@ func NewHandlers(cfg *config.Config, log zerolog.Logger) *Handlers {
 	if !proxyLinkInit(os.Getenv("PROXY_LINK_KEY")) {
 		h.log.Warn().Msg("PROXY_LINK_KEY invalid or unset, opaque links disabled")
 	}
-	h.segmentProxyClient = buildSegmentProxyClient(os.Getenv("ANIRAKU_SEGMENT_PROXY"), h.log)
+	h.segmentProxyClient = buildSegmentRelayClient(os.Getenv("ANIRAKU_SEGMENT_RELAY_URL"), os.Getenv("ANIRAKU_SEGMENT_RELAY_KEY"), h.log)
+	if h.segmentProxyClient == nil {
+		h.segmentProxyClient = buildSegmentProxyClient(os.Getenv("ANIRAKU_SEGMENT_PROXY"), h.log)
+	}
 	h.anilistCircuit = newCircuitBreaker()
 
 	// AnikotoTV resolves directly from megaplay.buzz (AniList/MAL-keyed);
