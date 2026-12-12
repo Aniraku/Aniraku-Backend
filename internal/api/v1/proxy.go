@@ -1460,11 +1460,25 @@ func (h *Handlers) rewriteHLSPlaylist(content, baseURL, headersJSON, proxyBase, 
 	// canary the client must strip, so they only work fetched directly from
 	// the viewer's browser, exactly like megaplay's own player. Such URIs are
 	// left absolute and unproxied.
+	//
+	// lostdreamland.cc (FlixCloud's segment CDN since their _v7 migration)
+	// is the same class, verified 2026-12-12: segments on
+	// /v1/<video-id>/seg-<n>-f1-v1-a0.png|.webp answer 200 with
+	// Access-Control-Allow-Origin: * from residential egress but 404
+	// {"error":"Item not found"} from this VPS's datacenter IP -- bare, with
+	// the master JWT, with cookies, any segment, even classics like One
+	// Piece ep1000 -- while fetch9/fetch10 playlist+key hosts serve the VPS
+	// fine. Either their edge recently started refusing hosting ASNs or the
+	// objects were never replicated for datacenter-routed requests; either
+	// way the proxy cannot fetch them, so leave segment URIs absolute for
+	// the browser (they need no auth or cookies). Keys/playlists stay
+	// proxied (fetch9/fetch10 accept the VPS).
 	megaSegmentHost := func(u string) bool {
 		if p, err := url.Parse(u); err == nil {
 			h := strings.ToLower(p.Hostname())
 			return strings.HasSuffix(h, "tiktokcdn.com") || strings.HasSuffix(h, "ipstatp.com") ||
-				strings.HasSuffix(h, "ibyteimg.com") || h == "yoot.akirax.buzz"
+				strings.HasSuffix(h, "ibyteimg.com") || h == "yoot.akirax.buzz" ||
+				strings.HasSuffix(h, "lostdreamland.cc")
 		}
 		return false
 	}
