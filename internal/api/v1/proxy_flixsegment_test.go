@@ -138,3 +138,17 @@ func TestSegmentRelayTransportRewrites(t *testing.T) {
 		t.Error("invalid relay URL must yield nil client")
 	}
 }
+
+func TestIsRetryableUpstreamStatus(t *testing.T) {
+	for _, tc := range []struct {
+		code int
+		want bool
+	}{
+		{200, false}, {206, false}, {301, false}, {403, true}, {404, false},
+		{429, true}, {500, true}, {502, true}, {503, true}, {504, true},
+	} {
+		if got := isRetryableUpstreamStatus(tc.code); got != tc.want {
+			t.Errorf("isRetryableUpstreamStatus(%d) = %v, want %v", tc.code, got, tc.want)
+		}
+	}
+}

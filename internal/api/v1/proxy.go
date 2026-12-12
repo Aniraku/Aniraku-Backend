@@ -690,7 +690,8 @@ func (h *Handlers) Proxy(w http.ResponseWriter, r *http.Request) { // Default: n
 	resp, err := h.doRequest(req, parsed.Scheme == "https")
 	if err == nil && r.Method == http.MethodGet &&
 		(resp.StatusCode == http.StatusForbidden ||
-			(resp.StatusCode == http.StatusTooManyRequests && isPlaylistPath)) {
+			(resp.StatusCode == http.StatusTooManyRequests && isPlaylistPath) ||
+			resp.StatusCode >= 500) {
 		resp.Body.Close()
 		select {
 		case <-r.Context().Done():
@@ -1425,6 +1426,21 @@ func buildSegmentProxyClient(raw string, log zerolog.Logger) *http.Client {
 	return &http.Client{Transport: tr, CheckRedirect: netguard.NoRedirects}
 }
 
+// isRetryableUpstreamStatus marks transient upstream responses worth a
+// transport fallthrough / one-shot retry: bot-wall 403s, rate limits, and
+// gateway/server blips (502/503/504/500). A mid-playback segment that
+// hits one should recover invisibly instead of surfacing as a player
+// ERR_FAILED.
+func isRetryableUpstreamStatus(code int) bool {
+	switch code {
+	case http.StatusForbidden, http.StatusTooManyRequests,
+		http.StatusInternalServerError, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
+}
+
 func (h *Handlers) doRequest(req *http.Request, https bool) (*http.Response, error) {
 	// The uTLS fingerprinting chain (h2 → h1 → native Go TLS) exists to get
 	// past CDN bot detection. Every transport dials through baseDialer, whose
@@ -1441,17 +1457,34 @@ func (h *Handlers) doRequest(req *http.Request, https bool) (*http.Response, err
 	// segment fetches ride that egress (residential proxy or tunnel);
 	// on any failure fall through to the normal direct chain.
 	if h.segmentProxyClient != nil && isFlixSegmentURL(req.URL) {
-		resp, err := h.segmentProxyClient.Do(req)
-		if err == nil && resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusTooManyRequests {
-			return resp, nil
+		// Fresh CONNECT per attempt: pooled residential exits can be
+		// individually blocked/rate-limited, so a 403/404/5xx or dial
+		// error retries on a new connection (likely a new exit IP)
+		// before falling back to the direct chain.
+		var lastErr error
+		lastStatus := 0
+		for attempt := 0; attempt < 3; attempt++ {
+			areq := req
+			if attempt > 0 {
+				areq = req.Clone(req.Context())
+				select {
+				case <-req.Context().Done():
+					return nil, req.Context().Err()
+				case <-time.After(120 * time.Millisecond):
+				}
+			}
+			resp, err := h.segmentProxyClient.Do(areq)
+			if err == nil && !isRetryableUpstreamStatus(resp.StatusCode) && resp.StatusCode != http.StatusNotFound {
+				return resp, nil
+			}
+			lastErr = err
+			if err == nil {
+				lastStatus = resp.StatusCode
+				io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				resp.Body.Close()
+			}
 		}
-		status := 0
-		if err == nil {
-			status = resp.StatusCode
-			io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			resp.Body.Close()
-		}
-		h.log.Debug().Err(err).Int("status", status).Str("host", req.URL.Host).
+		h.log.Debug().Err(lastErr).Int("status", lastStatus).Str("host", req.URL.Host).
 			Msg("segment proxy fetch failed, falling back to direct egress")
 	}
 
@@ -1477,7 +1510,7 @@ func (h *Handlers) doRequest(req *http.Request, https bool) (*http.Response, err
 	host := req.URL.Host
 	if entry, ok := proxyTransportMemo.Load(host); ok && time.Since(entry.(proxyTransportEntry).at) < proxyMemoTTL {
 		resp, err := entry.(proxyTransportEntry).client.Do(req)
-		if err == nil && resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusTooManyRequests {
+		if err == nil && !isRetryableUpstreamStatus(resp.StatusCode) {
 			return resp, nil
 		}
 		if err == nil {
@@ -1498,7 +1531,7 @@ func (h *Handlers) doRequest(req *http.Request, https bool) (*http.Response, err
 			lastErr = err
 			continue
 		}
-		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+		if isRetryableUpstreamStatus(resp.StatusCode) {
 			// Drain and close so the connection can be reused.
 			io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			resp.Body.Close()
