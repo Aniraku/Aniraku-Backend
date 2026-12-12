@@ -196,6 +196,7 @@ func NewManager(log zerolog.Logger) *Manager {
 			NewAnvProvider(log),
 			NewAnixoProvider(log),
 			NewAniPMProvider(log, "", ""),
+			NewMiruroProvider(log),
 		},
 		httpClient:      &http.Client{Timeout: 45 * time.Second, Transport: netguard.NewTransport()},
 		hentaiCache:     map[int]hentaiEntry{},
@@ -719,6 +720,7 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 		// FlixCloud first (2026-11-20, operator): the main server — its
 		// Yokan/Monaka/Mikan slots lead both the server list and playback.
 		{"flixcloud", nil, m.collectFlixServers, true},
+		{"miruro", nil, m.collectMiruroServers, !hentai},
 		{"anikoto", nil, m.collectAnikotoServers, !hentai},
 		{"animex", nil, m.collectAnimeXServers, !hentai},
 		{"zoko", nil, m.collectZokoServers, !zokoPaused},
@@ -907,7 +909,7 @@ func (m *Manager) finishServerFanOut(ctx context.Context, cacheKey serverRequest
 	// priority as the primary sort key, so this order is what the player
 	// sees even when verdicts differ.
 	allServers := pools["anipm"]
-	for _, pool := range [][]core.Server{pools["kaa"], pools["flixcloud"], mvServers, pools["anv"], pools["animex"], pools["anikoto"], zkServers, nnServers, pools["animegg"], pools["aniwaves"], pools["zenbu"], pools["novuscloud"], pools["anixo"]} {
+	for _, pool := range [][]core.Server{pools["kaa"], pools["flixcloud"], pools["miruro"], mvServers, pools["anv"], pools["animex"], pools["anikoto"], zkServers, nnServers, pools["animegg"], pools["aniwaves"], pools["zenbu"], pools["novuscloud"], pools["anixo"]} {
 		allServers = append(allServers, pool...)
 	}
 	// Same-language subtitle tracks get distinguishable lang codes before
@@ -971,6 +973,7 @@ var cuteServerNames = map[string]string{
 	"Lyra":   "Kuri", // chestnut
 	"Kohaku": "Kompeito",
 	"Nuri":   "Manju",
+	"Miruro": "Anmitsu",
 	"Kaa":    "Kashi", // 菓子, sweets
 	"Zenbu":  "Zenzai",
 	"Yuta":   "Yokan",
@@ -1091,6 +1094,30 @@ func (m *Manager) collectZokoServers(ctx context.Context, anilistID string, epis
 		}
 		sr = m.withDubSubtitles(ctx, "zoko", lang, anilistID, episode, sr)
 		out = appendNamedServers(out, []string{zokoServerName}, "zoko", lang, sr)
+	}
+	return out
+}
+
+// collectMiruroServers maps strm.cx (Miruro) sources to the single
+// Miruro server (cute-renamed Anmitsu at mint time).
+func (m *Manager) collectMiruroServers(ctx context.Context, anilistID string, episode int, lang string) []core.Server {
+	var out []core.Server
+	for _, prov := range m.providers {
+		mp, ok := prov.(*MiruroProvider)
+		if !ok {
+			continue
+		}
+		sr, err := mp.FindEpisodeSource(ctx, anilistID, episode, lang)
+		if err != nil {
+			m.log.Warn().Err(err).Str("provider", "miruro").Str("anilistId", anilistID).
+				Int("episode", episode).Str("lang", lang).Msg("servers: provider failed")
+			continue
+		}
+		if sr == nil || len(sr.Sources) == 0 {
+			continue // provider logs its own reason (Warn inside miruro.go)
+		}
+		sr = m.withDubSubtitles(ctx, "miruro", lang, anilistID, episode, sr)
+		out = appendNamedServers(out, []string{miruroServerName}, "miruro", lang, sr)
 	}
 	return out
 }
