@@ -74,7 +74,7 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 
 	h.notifyEpisode(anilistID, req.Episode)
 	proxyStreamResult(r, result, req.Lang)
-	h.respondJSON(w, http.StatusOK, h.mintStreamSources(result))
+	h.respondJSON(w, http.StatusOK, h.mintStreamSources(r, result))
 }
 
 // proxyStreamResult makes the API response safe for browsers. Providers return
@@ -110,12 +110,15 @@ func proxySources(r *http.Request, sources []core.Source, headers map[string]str
 		// Subtitle tracks ride the same proxy as the video. Their CDNs
 		// answer 403 without the provider's UA/Referer/cookies, and those
 		// headers only exist server-side, so a raw subtitle URL cannot be
-		// fetched by the client on most providers.
+		// fetched by the client on most providers. Exception (native app
+		// + FlixCloud): its subs sit on the segment-CDN family the VPS IP
+		// is blocked on, so they go direct like the segments do
+		// (flixDirectSubtitle).
 		// Deep copy first: out is a shallow copy, so writing through the
 		// Subtitles slice would bake this request's proxyBase into the
 		// provider's cached result (the bug pinned for source URLs by
 		// TestProxySourcesNoCrossRequestPoison).
-		if len(source.Subtitles) > 0 {
+		if len(source.Subtitles) > 0 && !flixDirectSubtitle(r, "", source.URL) {
 			subs := make([]core.Subtitle, len(source.Subtitles))
 			copy(subs, source.Subtitles)
 			for j := range subs {
@@ -235,7 +238,7 @@ func (h *Handlers) LegacyEpsrc(w http.ResponseWriter, r *http.Request) {
 	}
 
 	proxyStreamResult(r, result, lang)
-	h.respondJSON(w, http.StatusOK, h.mintStreamSources(result))
+	h.respondJSON(w, http.StatusOK, h.mintStreamSources(r, result))
 }
 
 func (h *Handlers) GetServers(w http.ResponseWriter, r *http.Request) {
@@ -294,7 +297,7 @@ func (h *Handlers) GetServers(w http.ResponseWriter, r *http.Request) {
 	if hasSources(servers) {
 		h.notifyEpisode(anilistID, episode)
 	}
-	h.respondJSON(w, http.StatusOK, h.mintSourcesForClient(servers))
+	h.respondJSON(w, http.StatusOK, h.mintSourcesForClient(r, servers))
 }
 
 // blockedProxyPorts are well-known non-HTTP service ports the media proxy
@@ -327,7 +330,7 @@ func isSubtitleURL(pathLower string) bool {
 // client: they are sealed inside the token, and the visible "headers"
 // fields are dropped. Without the key the responses pass through unchanged
 // (legacy raw-URL behavior, app compatibility).
-func (h *Handlers) mintSourcesForClient(servers []core.Server) []core.Server {
+func (h *Handlers) mintSourcesForClient(r *http.Request, servers []core.Server) []core.Server {
 	// Learn every host in the response FIRST — sealed or not, these are
 	// provider-resolved playback targets and the proxy gate must accept
 	// them even when the upstream rotated to an unlisted CDN (subtitle
@@ -350,10 +353,16 @@ func (h *Handlers) mintSourcesForClient(servers []core.Server) []core.Server {
 	out := make([]core.Server, 0, len(servers))
 	for _, srv := range servers {
 		srcs := make([]core.Source, 0, len(srv.Sources))
+		keepHeaders := false
 		for _, src := range srv.Sources {
 			if src.URL == "" {
 				continue
 			}
+			// Native app + FlixCloud: subs go direct (see
+			// flixDirectSubtitle) and the server's Referer/UA stay
+			// visible so the app can replay them on its direct
+			// subtitle fetches. Decided before src.URL is sealed.
+			subsDirect := len(src.Subtitles) > 0 && flixDirectSubtitle(r, srv.Provider, src.URL)
 			if link, err := mintProxyLink(src.URL, srv.Headers); err == nil {
 				src.URL = link
 			}
@@ -364,9 +373,13 @@ func (h *Handlers) mintSourcesForClient(servers []core.Server) []core.Server {
 			if len(src.Subtitles) > 0 {
 				subs := make([]core.Subtitle, len(src.Subtitles))
 				copy(subs, src.Subtitles)
-				for j := range subs {
-					if link, err := mintProxyLink(subs[j].URL, srv.Headers); err == nil {
-						subs[j].URL = link
+				if subsDirect {
+					keepHeaders = true
+				} else {
+					for j := range subs {
+						if link, err := mintProxyLink(subs[j].URL, srv.Headers); err == nil {
+							subs[j].URL = link
+						}
 					}
 				}
 				src.Subtitles = subs
@@ -377,14 +390,16 @@ func (h *Handlers) mintSourcesForClient(servers []core.Server) []core.Server {
 			continue
 		}
 		srv.Sources = srcs
-		srv.Headers = nil // scraper-session headers are sealed in the links
+		if !keepHeaders {
+			srv.Headers = nil // scraper-session headers are sealed in the links
+		}
 		out = append(out, srv)
 	}
 	return out
 }
 
 // mintStreamSources seals a StreamResult's sources the same way.
-func (h *Handlers) mintStreamSources(result *core.StreamResult) *core.StreamResult {
+func (h *Handlers) mintStreamSources(r *http.Request, result *core.StreamResult) *core.StreamResult {
 	// Same first-learn as mintSourcesForClient: vouch every provider
 	// handout (sources + subtitles) before any seal decision.
 	if result != nil {
@@ -403,19 +418,28 @@ func (h *Handlers) mintStreamSources(result *core.StreamResult) *core.StreamResu
 		return result
 	}
 	srcs := make([]core.Source, 0, len(result.Sources))
+	keepHeaders := false
 	for _, src := range result.Sources {
 		if src.URL == "" {
 			continue
 		}
+		// Native app + FlixCloud: subs go direct like the segments
+		// (flixDirectSubtitle); headers stay visible for the app's
+		// direct subtitle fetches. Decided before src.URL is sealed.
+		subsDirect := len(src.Subtitles) > 0 && flixDirectSubtitle(r, "", src.URL)
 		if link, err := mintProxyLink(src.URL, result.Headers); err == nil {
 			src.URL = link
 		}
 		if len(src.Subtitles) > 0 {
 			subs := make([]core.Subtitle, len(src.Subtitles))
 			copy(subs, src.Subtitles)
-			for j := range subs {
-				if link, err := mintProxyLink(subs[j].URL, result.Headers); err == nil {
-					subs[j].URL = link
+			if subsDirect {
+				keepHeaders = true
+			} else {
+				for j := range subs {
+					if link, err := mintProxyLink(subs[j].URL, result.Headers); err == nil {
+						subs[j].URL = link
+					}
 				}
 			}
 			src.Subtitles = subs
@@ -424,7 +448,9 @@ func (h *Handlers) mintStreamSources(result *core.StreamResult) *core.StreamResu
 	}
 	if len(srcs) > 0 {
 		result.Sources = srcs
-		result.Headers = nil // sealed in the links
+		if !keepHeaders {
+			result.Headers = nil // sealed in the links
+		}
 	}
 	return result
 }
@@ -1265,6 +1291,31 @@ func isFlixSegmentURL(u *url.URL) bool {
 	return false
 }
 
+// isFlixEgressURL widens the segment-egress match beyond the enumerated
+// host suffixes: FlixCloud objects — video segments AND sidecar subtitle
+// files (.ass/.srt on the same rotating CDNs, e.g. fernbucket.cc
+// observed 2026-12-13, not in the suffix list) — rotate through fresh
+// host families faster than the list grows. Any fetch carrying the
+// FlixCloud Referer (applied from the sealed headers before doRequest)
+// to a non-flixcloud.cc host is one of those objects; the playlist/key
+// hosts (*.flixcloud.cc) serve this VPS fine and stay on the direct
+// chain. Without this, fernbucket.subtitle fetches fell through to the
+// blocked direct egress and 404'd while video (playlist-guarded in the
+// rewriter) worked.
+func isFlixEgressURL(req *http.Request) bool {
+	if req == nil || req.URL == nil {
+		return false
+	}
+	if isFlixSegmentURL(req.URL) {
+		return true
+	}
+	host := strings.ToLower(req.URL.Hostname())
+	if strings.HasSuffix(host, "flixcloud.cc") {
+		return false
+	}
+	return strings.Contains(req.Header.Get("Referer"), "flixcloud.cc")
+}
+
 func dialContextOf(d proxy.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	if cd, ok := d.(proxy.ContextDialer); ok {
 		return cd.DialContext
@@ -1456,7 +1507,7 @@ func (h *Handlers) doRequest(req *http.Request, https bool) (*http.Response, err
 	// while serving residential IPs. When ANIRAKU_SEGMENT_PROXY is set,
 	// segment fetches ride that egress (residential proxy or tunnel);
 	// on any failure fall through to the normal direct chain.
-	if h.segmentProxyClient != nil && isFlixSegmentURL(req.URL) {
+	if h.segmentProxyClient != nil && isFlixEgressURL(req) {
 		// Fresh CONNECT per attempt: pooled residential exits can be
 		// individually blocked/rate-limited, so a 403/404/5xx or dial
 		// error retries on a new connection (likely a new exit IP)
@@ -1631,6 +1682,61 @@ func clientCanDirectSegments(r *http.Request) bool {
 	return strings.Contains(ua, "ExoPlayer") || strings.Contains(ua, "AppleCoreMedia")
 }
 
+// clientIsNativePlayer reports whether this request comes from the native
+// media app rather than a browser. The media-fetch signals
+// (clientCanDirectSegments: ExoPlayer/AppleCoreMedia UA or the flixcloud
+// Referer) usually only appear on playlist/segment requests, while
+// /servers and /stream requests carry the app's own HTTP-client UA
+// (okhttp/dalvik/aniraku — the trusted-app family the internal-token gate
+// recognizes). Browsers never send these tokens, so web clients are
+// never misclassified.
+func clientIsNativePlayer(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if clientCanDirectSegments(r) {
+		return true
+	}
+	ua := strings.ToLower(r.UserAgent())
+	return strings.Contains(ua, "okhttp") || strings.Contains(ua, "dalvik") ||
+		strings.Contains(ua, "aniraku")
+}
+
+// rawSourceURL unwraps a proxySources-wrapped source URL
+// (<base>/api/v1/proxy?url=<raw>&headers=…) back to the raw upstream URL;
+// anything else passes through unchanged.
+func rawSourceURL(raw string) string {
+	if u, err := url.Parse(raw); err == nil {
+		if inner := u.Query().Get("url"); inner != "" {
+			return inner
+		}
+	}
+	return raw
+}
+
+// flixDirectSubtitle reports whether a source's sidecar subtitle tracks
+// should go direct (raw, unsealed) for this client: native app + a
+// FlixCloud source. FlixCloud sidecar subs (.ass/.srt) live on the same
+// rotating segment-CDN family as the video segments (lostdreamland.cc,
+// fernbucket.cc, vault-*.shadowcdn.top, … — verified live 2026-12-13),
+// which refuses this VPS's datacenter egress (404 bare and with Referer,
+// same signature as the segments). The app's direct segment fetches
+// already work from the device IP, so its subtitle fetches go direct
+// too instead of burning the proxy (or the metered segment egress).
+// Source context (provider key, or the raw master URL for the /stream
+// path) is the signal — the subtitle hosts themselves rotate. All other
+// providers keep sealed/proxied subs: their CDNs gate on headers only
+// the proxy can supply (e.g. krussdomi Origin).
+func flixDirectSubtitle(r *http.Request, provider, sourceURL string) bool {
+	if !clientIsNativePlayer(r) {
+		return false
+	}
+	if provider == "flixcloud" {
+		return true
+	}
+	return isFlixcloudSource(rawSourceURL(sourceURL))
+}
+
 func (h *Handlers) rewriteHLSPlaylist(content, baseURL, headersJSON, proxyBase, al string, segDirectOpt ...bool) string {
 	segDirect := len(segDirectOpt) > 0 && segDirectOpt[0]
 	// Strip the wrong track from dual-audio masters BEFORE any URI rewriting:
@@ -1647,6 +1753,15 @@ func (h *Handlers) rewriteHLSPlaylist(content, baseURL, headersJSON, proxyBase, 
 	vouching := false
 	if pb, err := url.Parse(baseURL); err == nil {
 		vouching = isAllowedProxyHost(strings.ToLower(pb.Hostname()))
+	}
+	// FlixCloud-served playlist: subtitle renditions/segments get the
+	// same native-direct treatment as video segments (segDirect) —
+	// their hosts rotate through the same datacenter-refusing CDN
+	// family (segment objects and .vtt/.srt subtitle objects alike).
+	flixCtx := false
+	if pb, err := url.Parse(baseURL); err == nil &&
+		strings.HasSuffix(strings.ToLower(pb.Hostname()), "flixcloud.cc") {
+		flixCtx = true
 	}
 	learnPlaylistTarget := func(rawURL string) {
 		if !vouching {
@@ -1790,6 +1905,13 @@ func (h *Handlers) rewriteHLSPlaylist(content, baseURL, headersJSON, proxyBase, 
 				if alreadyProxied(absoluteURL) {
 					return match
 				}
+				// Native player + FlixCloud subtitle rendition: leave
+				// the rendition URI absolute so the player fetches the
+				// subtitle playlist (and its segments) direct from the
+				// device, exactly like video segments.
+				if segDirect && flixCtx && strings.Contains(original, "TYPE=SUBTITLES") {
+					return fmt.Sprintf("URI=\"%s\"", absoluteURL)
+				}
 				learnPlaylistTarget(absoluteURL)
 				if !megaSegmentHost(absoluteURL) && (needsProxyRewrite(absoluteURL) || headersJSON != "") {
 					return fmt.Sprintf("URI=\"%s\"", proxyChild(absoluteURL))
@@ -1847,7 +1969,11 @@ func (h *Handlers) rewriteHLSPlaylist(content, baseURL, headersJSON, proxyBase, 
 			}
 		}
 
-		if megaSegmentHost(absoluteURL) {
+		// Subtitle segments (.vtt/.srt lines) in a FlixCloud subtitle
+		// playlist go direct for native players too, same rationale as
+		// the rendition URI above.
+		subDirectSeg := segDirect && flixCtx && isSubtitleURL(strings.ToLower(absoluteURL))
+		if megaSegmentHost(absoluteURL) || subDirectSeg {
 			lines[i] = absoluteURL
 		} else if headersJSON != "" || needsProxyRewrite(absoluteURL) {
 			lines[i] = proxyChild(absoluteURL)

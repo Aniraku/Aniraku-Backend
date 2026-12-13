@@ -1,6 +1,7 @@
 package v1
 
 import (
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -208,7 +209,7 @@ func TestLegacyHandoutLearnsSubtitleHosts(t *testing.T) {
 	}}
 
 	h := &Handlers{}
-	h.mintSourcesForClient(servers)
+	h.mintSourcesForClient(httptest.NewRequest("GET", "http://127.0.0.1:43211/api/v1/servers", nil), servers)
 
 	if !isAllowedProxyHost(subHost) {
 		t.Errorf("legacy handout did not vouch subtitle host %q", subHost)
