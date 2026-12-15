@@ -151,7 +151,7 @@ func (p *FlixCloudProvider) fetchReanime(ctx context.Context, providerID string,
 		}
 
 		if resp.StatusCode != http.StatusOK {
-			p.log.Warn().Int("status", resp.StatusCode).Str("anilistId", providerID).
+			p.log.Warn().Int("upstream_status", resp.StatusCode).Str("anilistId", providerID).
 				Int("attempt", attempt).Msg("flixcloud: reanime returned non-200")
 			resp.Body.Close()
 			continue
@@ -491,7 +491,7 @@ func (p *FlixCloudProvider) fetchPlaybackToken(ctx context.Context, token string
 		return nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		p.log.Warn().Int("status", resp.StatusCode).Str("body", truncateForLog(string(body), 120)).
+		p.log.Warn().Int("upstream_status", resp.StatusCode).Str("body", truncateForLog(string(body), 120)).
 			Msg("flixcloud: playback token rejected (single-use token consumed or expired?)")
 		return nil
 	}

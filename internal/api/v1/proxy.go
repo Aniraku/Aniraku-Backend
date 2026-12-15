@@ -22,6 +22,7 @@ import (
 	"github.com/Aniraku/Aniraku-Backend/internal/streaming"
 	"github.com/rs/zerolog"
 	"golang.org/x/net/proxy"
+	"golang.org/x/net/publicsuffix"
 )
 
 func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
@@ -107,22 +108,29 @@ func proxySources(r *http.Request, sources []core.Source, headers map[string]str
 	wantAl := lang == "sub" || lang == "dub"
 	for i := range out {
 		source := &out[i]
-		// Subtitle tracks ride the same proxy as the video. Their CDNs
-		// answer 403 without the provider's UA/Referer/cookies, and those
-		// headers only exist server-side, so a raw subtitle URL cannot be
-		// fetched by the client on most providers. Exception (native app
-		// + FlixCloud): its subs sit on the segment-CDN family the VPS IP
-		// is blocked on, so they go direct like the segments do
-		// (flixDirectSubtitle).
+		// Subtitle tracks always ride the proxy. Their CDNs answer
+		// 403/404 without the provider's UA/Referer/cookies, and FlixCloud
+		// sidecars are additionally hosted on the same datacenter-blocked
+		// segment-CDN family as its video segments. Native players do not
+		// reliably replay source headers on subtitle requests (the failure
+		// that made direct FlixCloud subs unplayable in the app), so the
+		// server must fetch them. The proxy also normalizes ASS/SRT/SSA to
+		// WebVTT before the player sees them (see subtitle_vtt.go).
 		// Deep copy first: out is a shallow copy, so writing through the
 		// Subtitles slice would bake this request's proxyBase into the
 		// provider's cached result (the bug pinned for source URLs by
 		// TestProxySourcesNoCrossRequestPoison).
-		if len(source.Subtitles) > 0 && !flixDirectSubtitle(r, "", source.URL) {
-			subs := make([]core.Subtitle, len(source.Subtitles))
-			copy(subs, source.Subtitles)
-			for j := range subs {
-				subs[j].URL = proxyMediaURL(proxyBase, subs[j].URL, headersParam)
+		if len(source.Subtitles) > 0 {
+			subs := make([]core.Subtitle, 0, len(source.Subtitles))
+			for _, sub := range source.Subtitles {
+				// Bitmap tracks (.sup/.pgs) cannot be normalized to VTT
+				// and no target player renders them; omit instead of
+				// listing a track that always fails.
+				if !playableSubtitle(sub.URL) {
+					continue
+				}
+				sub.URL = proxyMediaURL(proxyBase, sub.URL, headersParam)
+				subs = append(subs, sub)
 			}
 			source.Subtitles = subs
 		}
@@ -358,29 +366,30 @@ func (h *Handlers) mintSourcesForClient(r *http.Request, servers []core.Server) 
 			if src.URL == "" {
 				continue
 			}
-			// Native app + FlixCloud: subs go direct (see
-			// flixDirectSubtitle) and the server's Referer/UA stay
-			// visible so the app can replay them on its direct
-			// subtitle fetches. Decided before src.URL is sealed.
-			subsDirect := len(src.Subtitles) > 0 && flixDirectSubtitle(r, srv.Provider, src.URL)
+			// Native app + FlixCloud: keep the server's Referer/UA
+			// visible so the app can replay them on the direct video
+			// segments the playlist rewrite leaves absolute. Subtitles
+			// are still sealed/proxied below. Decided before src.URL
+			// is sealed.
+			keepHeaders = keepHeaders || keepDirectHeaders(r, srv.Provider, src.URL)
 			if link, err := mintProxyLink(src.URL, srv.Headers); err == nil {
 				src.URL = link
 			}
-			// Subtitle tracks get their own opaque link: a raw URL here
-			// would bypass the proxy and lose the sealed UA/Referer the
-			// CDN requires. Deep copy, src shares the Subtitles backing
-			// array with the cached server result.
+			// Subtitle tracks always get their own opaque link. A raw
+			// URL here would bypass the proxy and lose the sealed
+			// UA/Referer the CDN requires (and the VTT normalization).
+			// Deep copy: src shares the Subtitles backing array with
+			// the cached server result.
 			if len(src.Subtitles) > 0 {
-				subs := make([]core.Subtitle, len(src.Subtitles))
-				copy(subs, src.Subtitles)
-				if subsDirect {
-					keepHeaders = true
-				} else {
-					for j := range subs {
-						if link, err := mintProxyLink(subs[j].URL, srv.Headers); err == nil {
-							subs[j].URL = link
-						}
+				subs := make([]core.Subtitle, 0, len(src.Subtitles))
+				for _, sub := range src.Subtitles {
+					if !playableSubtitle(sub.URL) {
+						continue
 					}
+					if link, err := mintProxyLink(sub.URL, srv.Headers); err == nil {
+						sub.URL = link
+					}
+					subs = append(subs, sub)
 				}
 				src.Subtitles = subs
 			}
@@ -423,24 +432,23 @@ func (h *Handlers) mintStreamSources(r *http.Request, result *core.StreamResult)
 		if src.URL == "" {
 			continue
 		}
-		// Native app + FlixCloud: subs go direct like the segments
-		// (flixDirectSubtitle); headers stay visible for the app's
-		// direct subtitle fetches. Decided before src.URL is sealed.
-		subsDirect := len(src.Subtitles) > 0 && flixDirectSubtitle(r, "", src.URL)
+		// Native app + FlixCloud: keep headers visible for the direct
+		// video segments (see keepDirectHeaders). Subtitles stay
+		// sealed/proxied and are normalized to WebVTT server-side.
+		keepHeaders = keepHeaders || keepDirectHeaders(r, "", src.URL)
 		if link, err := mintProxyLink(src.URL, result.Headers); err == nil {
 			src.URL = link
 		}
 		if len(src.Subtitles) > 0 {
-			subs := make([]core.Subtitle, len(src.Subtitles))
-			copy(subs, src.Subtitles)
-			if subsDirect {
-				keepHeaders = true
-			} else {
-				for j := range subs {
-					if link, err := mintProxyLink(subs[j].URL, result.Headers); err == nil {
-						subs[j].URL = link
-					}
+			subs := make([]core.Subtitle, 0, len(src.Subtitles))
+			for _, sub := range src.Subtitles {
+				if !playableSubtitle(sub.URL) {
+					continue
 				}
+				if link, err := mintProxyLink(sub.URL, result.Headers); err == nil {
+					sub.URL = link
+				}
+				subs = append(subs, sub)
 			}
 			src.Subtitles = subs
 		}
@@ -652,7 +660,10 @@ func (h *Handlers) Proxy(w http.ResponseWriter, r *http.Request) { // Default: n
 	// rewrite / key cache), and neither hls.js nor native HLS ranges them.
 	if rng := r.Header.Get("Range"); rng != "" {
 		p := strings.ToLower(parsed.Path)
-		if !strings.HasSuffix(p, ".m3u8") && !strings.HasSuffix(p, ".m3u") && !strings.HasSuffix(p, ".key") {
+		// Subtitles are small and must be read whole for VTT conversion;
+		// never forward a Range for them.
+		if !strings.HasSuffix(p, ".m3u8") && !strings.HasSuffix(p, ".m3u") &&
+			!strings.HasSuffix(p, ".key") && !isSubtitleURL(p) && subtitleContentKind(p, "") == "" {
 			req.Header.Set("Range", rng)
 		}
 	}
@@ -712,18 +723,54 @@ func (h *Handlers) Proxy(w http.ResponseWriter, r *http.Request) { // Default: n
 	// moment and a "Just a moment" interstitial 403 the next), and without
 	// the retry a single challenged segment mid-episode killed playback.
 	pathLower := strings.ToLower(parsed.Path)
-	isPlaylistPath := strings.HasSuffix(pathLower, ".m3u8") || strings.HasSuffix(pathLower, ".m3u")
 	resp, err := h.doRequest(req, parsed.Scheme == "https")
-	if err == nil && r.Method == http.MethodGet &&
-		(resp.StatusCode == http.StatusForbidden ||
-			(resp.StatusCode == http.StatusTooManyRequests && isPlaylistPath) ||
-			resp.StatusCode >= 500) {
-		resp.Body.Close()
-		select {
-		case <-r.Context().Done():
-			resp, err = nil, r.Context().Err()
-		case <-time.After(600 * time.Millisecond):
-			resp, err = h.doRequest(req.Clone(r.Context()), parsed.Scheme == "https")
+	if err == nil {
+		resp, req, err = h.followMediaRedirect(r.Context(), req, resp)
+		if err == nil && req.URL != nil {
+			if final := req.URL.String(); final != decodedURL {
+				decodedURL = final
+				parsed = req.URL
+				pathLower = strings.ToLower(parsed.Path)
+			}
+		}
+	}
+	if err == nil && r.Method == http.MethodGet {
+		// One 600ms retry for bot-wall 403s and gateway blips; two
+		// Retry-After-aware retries for 429s (segment CDNs rate-limit
+		// bursts and a short quiet pause turns the blip into a 200).
+		for attempt := 0; attempt < 2; attempt++ {
+			status := resp.StatusCode
+			retry := status == http.StatusForbidden || status == http.StatusTooManyRequests || status >= 500
+			if !retry {
+				break
+			}
+			delay := 600 * time.Millisecond
+			if status == http.StatusTooManyRequests {
+				delay = retryAfterDelay(resp)
+			}
+			resp.Body.Close()
+			select {
+			case <-r.Context().Done():
+				resp, err = nil, r.Context().Err()
+			case <-time.After(delay):
+				resp, err = h.doRequest(req.Clone(r.Context()), parsed.Scheme == "https")
+				if err == nil {
+					resp, req, err = h.followMediaRedirect(r.Context(), req, resp)
+					if err == nil && req.URL != nil {
+						if final := req.URL.String(); final != decodedURL {
+							decodedURL = final
+							parsed = req.URL
+							pathLower = strings.ToLower(parsed.Path)
+						}
+					}
+				}
+			}
+			if err != nil {
+				break
+			}
+			if status != http.StatusTooManyRequests {
+				break
+			}
 		}
 	}
 	if err != nil {
@@ -968,11 +1015,40 @@ func (h *Handlers) Proxy(w http.ResponseWriter, r *http.Request) { // Default: n
 	}
 	// Subtitle tracks served as downloadable blobs (moe /captions answers
 	// application/octet-stream): players need text/vtt to parse cues and
-	// otherwise download the file. Override only generic binary types,
-	// never a specific upstream type, working .vtt subtitles pass through
-	// untouched.
-	if isSubtitleURL(pathLower) && (ct == "" || ct == "application/octet-stream" || ct == "application/binary") {
+	// otherwise download the file. Image-based PGS/SUP subtitles stay
+	// binary; they cannot be converted to text.
+	if isSubtitleURL(pathLower) && !isImageSubtitlePath(pathLower) &&
+		(ct == "" || ct == "application/octet-stream" || ct == "application/binary") {
 		ct = "text/vtt; charset=utf-8"
+	}
+
+	// Normalize text subtitles to WebVTT. FlixCloud sidecars are mostly
+	// ASS/SSA (styled) and some SRT; the Android player and most web
+	// players render those inconsistently or not at all. Converting here
+	// also means the app never has to replay the CDN Referer/UA itself.
+	if resp.StatusCode == http.StatusOK && !isImageSubtitlePath(pathLower) {
+		kind := subtitleContentKind(pathLower, ct)
+		sniff := kind == "" && isSubtitleURL(pathLower)
+		if kind != "" || sniff {
+			body, rerr := io.ReadAll(io.LimitReader(resp.Body, subtitleMaxRead+1))
+			if rerr == nil && len(body) <= subtitleMaxRead {
+				if sniff {
+					kind = sniffSubtitleKind(body)
+				}
+				if converted, ok := subtitleToVTT(body, kind); ok {
+					resp.Body.Close()
+					cacheableMediaHeaders(w, "public, max-age=86400")
+					w.Header().Set("Content-Type", "text/vtt; charset=utf-8")
+					w.Header().Set("Content-Length", strconv.Itoa(len(converted)))
+					w.WriteHeader(http.StatusOK)
+					w.Write(converted)
+					return
+				}
+			}
+			// Not convertible (or too large): restore the consumed prefix
+			// and fall through to the normal streaming path.
+			resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), resp.Body))
+		}
 	}
 
 	// Partial-content responses (206) from a forwarded Range: pass through
@@ -1212,6 +1288,79 @@ func requestPublicBaseURL(r *http.Request) string {
 
 func proxyRedirectBlocked(status int) bool {
 	return status >= http.StatusMultipleChoices && status < http.StatusBadRequest
+}
+
+// sameSiteHost reports whether two hosts belong to the same registrable
+// domain. Used to allow media-CDN redirects (settlar object → media.settlar
+// edge) without turning the proxy into a general-purpose redirect relay.
+func sameSiteHost(a, b string) bool {
+	a = strings.ToLower(strings.Trim(strings.TrimSpace(a), "[]"))
+	b = strings.ToLower(strings.Trim(strings.TrimSpace(b), "[]"))
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	ea, err := publicsuffix.EffectiveTLDPlusOne(a)
+	if err != nil {
+		return false
+	}
+	eb, err := publicsuffix.EffectiveTLDPlusOne(b)
+	if err != nil {
+		return false
+	}
+	return ea == eb
+}
+
+// followMediaRedirect follows up to three media redirects when the target
+// stays on the same registrable site as the upstream host or is already on
+// the learned CDN allowlist. Cross-site redirects remain blocked: the proxy
+// is a scraper-session media relay, not an open redirector. Every accepted
+// target is learned, so rotated edge hosts are self-healing.
+func (h *Handlers) followMediaRedirect(ctx context.Context, req *http.Request, resp *http.Response) (*http.Response, *http.Request, error) {
+	curReq, curResp := req, resp
+	for hop := 0; hop < 3 && curResp != nil && proxyRedirectBlocked(curResp.StatusCode); hop++ {
+		loc := strings.TrimSpace(curResp.Header.Get("Location"))
+		if loc == "" {
+			break
+		}
+		base := curReq.URL
+		if curResp.Request != nil && curResp.Request.URL != nil {
+			base = curResp.Request.URL
+		}
+		next, err := base.Parse(loc)
+		if err != nil {
+			break
+		}
+		if next.Scheme != "http" && next.Scheme != "https" {
+			break
+		}
+		host := strings.ToLower(next.Hostname())
+		if port := next.Port(); port != "" && blockedProxyPorts[port] {
+			break
+		}
+		if isNuisanceProxyHost(host) || validateProxyTarget(host) != nil {
+			break
+		}
+		if !isAllowedProxyHost(host) && !sameSiteHost(base.Hostname(), host) {
+			break
+		}
+		LearnHostFromPlaylist(host)
+		if curResp.Body != nil {
+			io.Copy(io.Discard, io.LimitReader(curResp.Body, 4096))
+			curResp.Body.Close()
+		}
+		nextReq := curReq.Clone(ctx)
+		nextReq.URL = next
+		nextReq.Host = ""
+		curResp, err = h.doRequest(nextReq, next.Scheme == "https")
+		if err != nil {
+			return nil, nextReq, err
+		}
+		curReq = nextReq
+	}
+	return curResp, curReq, nil
 }
 
 // stripProxyNonce removes the legacy cache-busting "rn" query parameter from
@@ -1492,6 +1641,34 @@ func isRetryableUpstreamStatus(code int) bool {
 	return false
 }
 
+// retryAfterDelay is the pause before retrying a 429. It honors the
+// upstream Retry-After header (seconds or HTTP date), clamped so a hostile
+// or sloppy value cannot stall the request: 500ms floor, 5s ceiling, plus
+// up to 500ms of jitter so a burst of segment fetches does not retry in
+// lockstep and re-trip the limiter.
+func retryAfterDelay(resp *http.Response) time.Duration {
+	delay := 800 * time.Millisecond
+	if resp != nil {
+		if v := strings.TrimSpace(resp.Header.Get("Retry-After")); v != "" {
+			if secs, err := strconv.Atoi(v); err == nil && secs >= 0 {
+				delay = time.Duration(secs) * time.Second
+			} else if when, err := http.ParseTime(v); err == nil {
+				delay = time.Until(when)
+			}
+		}
+	}
+	if delay < 500*time.Millisecond {
+		delay = 500 * time.Millisecond
+	}
+	if delay > 5*time.Second {
+		delay = 5 * time.Second
+	}
+	if jitter := time.Duration(time.Now().UnixNano() % int64(500*time.Millisecond)); jitter > 0 {
+		delay += jitter
+	}
+	return delay
+}
+
 func (h *Handlers) doRequest(req *http.Request, https bool) (*http.Response, error) {
 	// The uTLS fingerprinting chain (h2 → h1 → native Go TLS) exists to get
 	// past CDN bot detection. Every transport dials through baseDialer, whose
@@ -1535,7 +1712,7 @@ func (h *Handlers) doRequest(req *http.Request, https bool) (*http.Response, err
 				resp.Body.Close()
 			}
 		}
-		h.log.Debug().Err(lastErr).Int("status", lastStatus).Str("host", req.URL.Host).
+		h.log.Debug().Err(lastErr).Int("upstream_status", lastStatus).Str("host", req.URL.Host).
 			Msg("segment proxy fetch failed, falling back to direct egress")
 	}
 
@@ -1649,8 +1826,22 @@ func applyProxyQueryHeaders(req *http.Request, headersJSON string) {
 	// provider-default one: mp4upload answers provider referers (or
 	// empty) with 403 while the site referer gets 206 for the same
 	// token (measured live).
-	if strings.Contains(strings.ToLower(req.URL.String()), "mp4upload") {
+	lowerTarget := strings.ToLower(req.URL.String())
+	if strings.Contains(lowerTarget, "mp4upload") {
 		req.Header.Set("Referer", "https://mp4upload.com/")
+	}
+	// Megaplay's worker/file CDN family (same edges as the zenbu pools,
+	// see zenbuCDNReferer) rejects any referer but its own player with a
+	// fast 403. This covers the subtitle hosts too: hc6kp.mysubsplay.com,
+	// lostproject.club and silentvoyage.space answered 403 with the
+	// provider's referer and 200 with Megaplay's (measured live
+	// 2026-12-15, the subtitle 5xx burst).
+	megaHost := strings.Contains(lowerTarget, "mysubsplay.com") ||
+		strings.Contains(lowerTarget, "lostproject.club") ||
+		strings.Contains(lowerTarget, "silentvoyage.space")
+	if megaHost {
+		req.Header.Set("Referer", "https://megaplay.buzz/")
+		req.Header.Set("Origin", "https://megaplay.buzz")
 	}
 	if req.Header.Get("User-Agent") == "" {
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
@@ -1714,20 +1905,14 @@ func rawSourceURL(raw string) string {
 	return raw
 }
 
-// flixDirectSubtitle reports whether a source's sidecar subtitle tracks
-// should go direct (raw, unsealed) for this client: native app + a
-// FlixCloud source. FlixCloud sidecar subs (.ass/.srt) live on the same
-// rotating segment-CDN family as the video segments (lostdreamland.cc,
-// fernbucket.cc, vault-*.shadowcdn.top, … — verified live 2026-12-13),
-// which refuses this VPS's datacenter egress (404 bare and with Referer,
-// same signature as the segments). The app's direct segment fetches
-// already work from the device IP, so its subtitle fetches go direct
-// too instead of burning the proxy (or the metered segment egress).
-// Source context (provider key, or the raw master URL for the /stream
-// path) is the signal — the subtitle hosts themselves rotate. All other
-// providers keep sealed/proxied subs: their CDNs gate on headers only
-// the proxy can supply (e.g. krussdomi Origin).
-func flixDirectSubtitle(r *http.Request, provider, sourceURL string) bool {
+// keepDirectHeaders reports whether a native app request should still see
+// the provider's Referer/UA for a FlixCloud source. The video segments are
+// left absolute in the rewritten playlist (the device fetches them direct
+// because the VPS IP is blocked), so the player needs those headers. The
+// master itself stays sealed/proxied. Subtitles do NOT use this: they are
+// always fetched through the proxy and normalized to WebVTT, because native
+// subtitle fetches do not reliably replay per-source headers.
+func keepDirectHeaders(r *http.Request, provider, sourceURL string) bool {
 	if !clientIsNativePlayer(r) {
 		return false
 	}
@@ -1754,15 +1939,9 @@ func (h *Handlers) rewriteHLSPlaylist(content, baseURL, headersJSON, proxyBase, 
 	if pb, err := url.Parse(baseURL); err == nil {
 		vouching = isAllowedProxyHost(strings.ToLower(pb.Hostname()))
 	}
-	// FlixCloud-served playlist: subtitle renditions/segments get the
-	// same native-direct treatment as video segments (segDirect) —
-	// their hosts rotate through the same datacenter-refusing CDN
-	// family (segment objects and .vtt/.srt subtitle objects alike).
-	flixCtx := false
-	if pb, err := url.Parse(baseURL); err == nil &&
-		strings.HasSuffix(strings.ToLower(pb.Hostname()), "flixcloud.cc") {
-		flixCtx = true
-	}
+	// FlixCloud-served playlists: video segments keep the native-direct
+	// treatment, but subtitle renditions stay proxied so the backend can
+	// fetch the datacenter-blocked hosts and normalize ASS/SRT to VTT.
 	learnPlaylistTarget := func(rawURL string) {
 		if !vouching {
 			return
@@ -1905,13 +2084,9 @@ func (h *Handlers) rewriteHLSPlaylist(content, baseURL, headersJSON, proxyBase, 
 				if alreadyProxied(absoluteURL) {
 					return match
 				}
-				// Native player + FlixCloud subtitle rendition: leave
-				// the rendition URI absolute so the player fetches the
-				// subtitle playlist (and its segments) direct from the
-				// device, exactly like video segments.
-				if segDirect && flixCtx && strings.Contains(original, "TYPE=SUBTITLES") {
-					return fmt.Sprintf("URI=\"%s\"", absoluteURL)
-				}
+				// Subtitle renditions stay proxied even for native
+				// clients: the backend fetches the blocked sidecar
+				// hosts and converts ASS/SRT to WebVTT.
 				learnPlaylistTarget(absoluteURL)
 				if !megaSegmentHost(absoluteURL) && (needsProxyRewrite(absoluteURL) || headersJSON != "") {
 					return fmt.Sprintf("URI=\"%s\"", proxyChild(absoluteURL))
@@ -1969,13 +2144,14 @@ func (h *Handlers) rewriteHLSPlaylist(content, baseURL, headersJSON, proxyBase, 
 			}
 		}
 
-		// Subtitle segments (.vtt/.srt lines) in a FlixCloud subtitle
-		// playlist go direct for native players too, same rationale as
-		// the rendition URI above.
-		subDirectSeg := segDirect && flixCtx && isSubtitleURL(strings.ToLower(absoluteURL))
-		if megaSegmentHost(absoluteURL) || subDirectSeg {
+		// Subtitle segment lines always stay proxied (see the rendition
+		// branch above): the backend must fetch the blocked sidecar hosts
+		// and normalize ASS/SRT to WebVTT before the player sees them.
+		lowerChild := strings.ToLower(absoluteURL)
+		subtitleLeg := isSubtitleURL(lowerChild) || subtitleContentKind(lowerChild, "") != ""
+		if !subtitleLeg && megaSegmentHost(absoluteURL) {
 			lines[i] = absoluteURL
-		} else if headersJSON != "" || needsProxyRewrite(absoluteURL) {
+		} else if headersJSON != "" || needsProxyRewrite(absoluteURL) || subtitleLeg {
 			lines[i] = proxyChild(absoluteURL)
 		} else {
 			lines[i] = absoluteURL

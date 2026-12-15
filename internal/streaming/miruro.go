@@ -135,7 +135,7 @@ func (p *MiruroProvider) FindEpisodeSource(ctx context.Context, providerID strin
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		p.log.Warn().Int("status", resp.StatusCode).Str("anilistId", providerID).Int("episode", episode).
+		p.log.Warn().Int("upstream_status", resp.StatusCode).Str("anilistId", providerID).Int("episode", episode).
 			Msg("miruro: availability non-200")
 		return nil, nil
 	}
@@ -188,7 +188,7 @@ func (p *MiruroProvider) FindEpisodeSource(ctx context.Context, providerID strin
 	pageBody, _ := io.ReadAll(io.LimitReader(presp.Body, 2<<20))
 	presp.Body.Close()
 	if presp.StatusCode != http.StatusOK {
-		p.log.Warn().Int("status", presp.StatusCode).Str("anilistId", providerID).Int("episode", episode).
+		p.log.Warn().Int("upstream_status", presp.StatusCode).Str("anilistId", providerID).Int("episode", episode).
 			Msg("miruro: stream page non-200")
 		return nil, nil
 	}
