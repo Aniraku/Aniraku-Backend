@@ -1,7 +1,6 @@
 package v1
 
 import (
-	"strings"
 	"testing"
 	"time"
 
@@ -77,18 +76,24 @@ func TestEpisodeCheckDeadline(t *testing.T) {
 	}
 }
 
-func TestEpisodeNotificationPrefixMatchesWordingVariants(t *testing.T) {
-	prefix := episodeNotificationPrefix(9)
-	for _, msg := range []string{
-		"Episode 9 of Devils' Crest is now available",
-		"Episode 9 of Devils' Crest is now available (Sub & Dub)",
-	} {
-		if !strings.HasPrefix(msg, prefix) {
-			t.Errorf("prefix %q should match %q", prefix, msg)
-		}
+func TestNotificationEpisode(t *testing.T) {
+	tests := []struct {
+		message string
+		want    int
+	}{
+		{"Episode 9 of Devils' Crest is now available", 9},
+		{"Episode 9 of Devils' Crest is now available (Sub & Dub)", 9},
+		{"Episode 12 is available now", 12},
+		{"Episode 90 of Something is now available", 90},
+		{"Episode 9", 9},
+		{"New Episode 9 of Something", 0},
+		{"Episode nine of Something", 0},
+		{"", 0},
 	}
-	if strings.HasPrefix("Episode 90 of Devils' Crest is now available", prefix) {
-		t.Fatal("prefix must not match episode 90")
+	for _, tt := range tests {
+		if got := notificationEpisode(tt.message); got != tt.want {
+			t.Errorf("notificationEpisode(%q) = %d, want %d", tt.message, got, tt.want)
+		}
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -62,6 +63,13 @@ const (
 	// notifierBackfillGiveUp is the minimum retry window for backfilled
 	// checks; fresh episodes keep their normal airedAt+6h deadline.
 	notifierBackfillGiveUp = time.Hour
+	// backfillInterval re-scans the mirror schedule while the process stays
+	// up, so an episode missed by the live nextAiringEpisode path is picked
+	// up within half an hour instead of waiting for the next restart.
+	backfillInterval = 30 * time.Minute
+	// notifierHandledRetention bounds the backfill dedupe keys; the 48h
+	// schedule window is well inside it.
+	notifierHandledRetention = 72 * time.Hour
 	// scheduleStaleAfter is how old a book entry's AniList data may get
 	// before the refresher re-queries it.
 	scheduleStaleAfter = 30 * time.Minute
@@ -81,6 +89,7 @@ type episodeCheck struct {
 	nextAttempt time.Time
 	giveUpAt    time.Time // per-check deadline; zero -> airedAt+notifierGiveUpAfter
 	attempts    int
+	sourceFound bool // skip re-probing when only the notification send failed
 	notified    bool
 	dead        bool
 }
@@ -107,19 +116,21 @@ type showBook struct {
 // notifierState is the scheduler's bounded memory: the airing book, the
 // bookmark set it must match, and the sent-key dedupe (animeID:episode).
 type notifierState struct {
-	mu    sync.Mutex
-	book  map[int]*showBook
-	seen  map[int]struct{}
-	sent  map[string]time.Time
-	cycle int // incrementing stamp for refresher fairness
+	mu      sync.Mutex
+	book    map[int]*showBook
+	seen    map[int]struct{}
+	sent    map[string]time.Time
+	handled map[string]time.Time // backfill dedupe (animeID:episode)
+	cycle   int                  // incrementing stamp for refresher fairness
 }
 
 func (h *Handlers) notifier() *notifierState {
 	h.notifyOnce.Do(func() {
 		h.notifyState = &notifierState{
-			book: map[int]*showBook{},
-			seen: map[int]struct{}{},
-			sent: map[string]time.Time{},
+			book:    map[int]*showBook{},
+			seen:    map[int]struct{}{},
+			sent:    map[string]time.Time{},
+			handled: map[string]time.Time{},
 		}
 	})
 	return h.notifyState
@@ -364,13 +375,26 @@ func (h *Handlers) bookmarkUsers(ctx context.Context, animeID int) ([]string, st
 	return userIDs, title, nil
 }
 
+var episodeMessageRE = regexp.MustCompile(`^Episode\s+(\d+)(?:\s|$)`)
+
+// notificationEpisode extracts the episode number from a notification
+// message regardless of the title or web-client suffix wording, so both
+// writers dedupe even if a bookmark title or copy changes.
+func notificationEpisode(message string) int {
+	m := episodeMessageRE.FindStringSubmatch(message)
+	if len(m) != 2 {
+		return 0
+	}
+	n, _ := strconv.Atoi(m[1])
+	return n
+}
+
 // notifiedUsers returns the set of users who already have any wording of
 // this episode's notification (the backend's exact message or the web
 // client's "(Sub & Dub)" suffix), so retries and both writers never double
 // it.
 func (h *Handlers) notifiedUsers(ctx context.Context, animeID, episode int) (map[string]bool, error) {
 	const pageSize = 1000
-	prefix := episodeNotificationPrefix(episode)
 	notified := make(map[string]bool)
 	for offset := 0; offset < 100*pageSize; offset += pageSize {
 		path := fmt.Sprintf("/rest/v1/notifications?select=user_id,message&type=eq.new_episode&anime_id=eq.%d&order=user_id&limit=%d&offset=%d",
@@ -394,7 +418,7 @@ func (h *Handlers) notifiedUsers(ctx context.Context, animeID, episode int) (map
 			return nil, err
 		}
 		for _, row := range rows {
-			if strings.HasPrefix(row.Message, prefix) {
+			if notificationEpisode(row.Message) == episode {
 				notified[row.UserID] = true
 			}
 		}
@@ -403,10 +427,6 @@ func (h *Handlers) notifiedUsers(ctx context.Context, animeID, episode int) (map
 		}
 	}
 	return notified, nil
-}
-
-func episodeNotificationPrefix(episode int) string {
-	return fmt.Sprintf("Episode %d of ", episode)
 }
 
 func (h *Handlers) supabaseServiceRequest(ctx context.Context, method, path string, body io.Reader, headers map[string]string) (*http.Response, error) {
@@ -459,9 +479,11 @@ func (h *Handlers) runSourceNotifier(ctx context.Context) {
 	bookmarkTicker := time.NewTicker(5 * time.Minute)
 	refreshTicker := time.NewTicker(scheduleRefreshInterval)
 	sweepTicker := time.NewTicker(time.Minute)
+	backfillTicker := time.NewTicker(backfillInterval)
 	defer bookmarkTicker.Stop()
 	defer refreshTicker.Stop()
 	defer sweepTicker.Stop()
+	defer backfillTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -472,6 +494,8 @@ func (h *Handlers) runSourceNotifier(ctx context.Context) {
 			h.refreshOneAiring(ctx, st)
 		case <-sweepTicker.C:
 			h.sweepDueChecks(ctx, st)
+		case <-backfillTicker.C:
+			h.backfillMissedEpisodes(ctx, st)
 		}
 	}
 }
@@ -702,12 +726,6 @@ func (h *Handlers) sweepDueChecks(ctx context.Context, st *notifierState) {
 			due = append(due, dueCheck{id: id, episode: ep})
 		}
 	}
-	for _, d := range due {
-		if c, ok := st.book[d.id].checks[d.episode]; ok {
-			c.nextAttempt = now.Add(notifierRetryDelay)
-			c.attempts++
-		}
-	}
 	st.mu.Unlock()
 	if len(due) == 0 {
 		return
@@ -735,21 +753,28 @@ func (h *Handlers) sweepDueChecks(ctx context.Context, st *notifierState) {
 			st.mu.Unlock()
 			continue
 		}
+		// Stamp the retry cadence when THIS episode's probe starts, so a
+		// long sweep cannot make every check immediately due again.
+		c.nextAttempt = time.Now().Add(notifierRetryDelay)
+		c.attempts++
+		hasSource := c.sourceFound
 		st.mu.Unlock()
 
-		// Probe 1: Megaplay only — one upstream call.
-		pctx, cancel := context.WithTimeout(ctx, 40*time.Second)
-		hasSource := h.stream.MegaVidSourceAvailable(pctx, d.id, d.episode, "sub")
-		cancel()
-		// Probe 2: the real multi-provider resolution — the same signal a
-		// user's play produces. Megaplay misses plenty of episodes other
-		// providers carry, and "available in the app" is what the
-		// notification means.
 		if !hasSource {
-			fctx, fcancel := context.WithTimeout(ctx, 45*time.Second)
-			servers := h.stream.FindAllServers(fctx, d.id, d.episode, "sub", nil)
-			hasSource = hasSources(servers)
-			fcancel()
+			// Probe 1: Megaplay only — one upstream call.
+			pctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+			hasSource = h.stream.MegaVidSourceAvailable(pctx, d.id, d.episode, "sub")
+			cancel()
+			// Probe 2: the real multi-provider resolution — the same signal a
+			// user's play produces. Megaplay misses plenty of episodes other
+			// providers carry, and "available in the app" is what the
+			// notification means.
+			if !hasSource {
+				fctx, fcancel := context.WithTimeout(ctx, 45*time.Second)
+				servers := h.stream.FindAllServers(fctx, d.id, d.episode, "sub", nil)
+				hasSource = hasSources(servers)
+				fcancel()
+			}
 		}
 		attempted++
 
@@ -760,25 +785,40 @@ func (h *Handlers) sweepDueChecks(ctx context.Context, st *notifierState) {
 			continue
 		}
 		c, ok = entry.checks[d.episode]
-		if !ok {
+		if !ok || c.dead {
 			st.mu.Unlock()
 			continue
 		}
-		if hasSource {
-			c.notified = true
+		if !hasSource {
 			st.mu.Unlock()
-			found++
-			go func() {
-				sctx, scancel := context.WithTimeout(context.Background(), 30*time.Second)
-				defer scancel()
-				if err := h.sendEpisodeNotifications(sctx, d.id, d.episode, true); err != nil {
-					h.log.Warn().Err(err).Int("animeId", d.id).Int("episode", d.episode).
-						Msg("scheduled episode notification failed")
-				}
-			}()
 			continue
 		}
+		c.sourceFound = true
+		c.notified = true
+		key := backfillKey(d.id, d.episode)
+		st.sent[key] = time.Now()
+		st.pruneSentLocked()
 		st.mu.Unlock()
+		found++
+		go func(animeID, episode int) {
+			sctx, scancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer scancel()
+			if err := h.sendEpisodeNotifications(sctx, animeID, episode, true); err != nil {
+				// Keep the source result and retry just the send; never
+				// lose a found episode to a transient Supabase failure.
+				st.mu.Lock()
+				if entry, ok := st.book[animeID]; ok {
+					if c, ok := entry.checks[episode]; ok {
+						c.notified = false
+						c.nextAttempt = time.Now().Add(notifierRetryDelay)
+					}
+				}
+				delete(st.sent, backfillKey(animeID, episode))
+				st.mu.Unlock()
+				h.log.Warn().Err(err).Int("animeId", animeID).Int("episode", episode).
+					Msg("scheduled episode notification failed")
+			}
+		}(d.id, d.episode)
 	}
 	h.log.Info().Int("attempted", attempted).Int("found", found).Int("gaveUp", gaveUp).
 		Msg("source notifier: sweep complete")
@@ -806,12 +846,25 @@ type scheduleRow struct {
 	MediaID  int `json:"mediaId"`
 }
 
-// backfillMissedEpisodes runs once after the bookmark book loads and queues
-// immediate checks for every bookmarked episode aired in the last
-// scheduleBackfillWindow that has no check yet.
+type backfillCandidate struct {
+	animeID int
+	episode int
+	airedAt time.Time
+}
+
+func backfillKey(animeID, episode int) string {
+	return strconv.Itoa(animeID) + ":" + strconv.Itoa(episode)
+}
+
+// backfillMissedEpisodes scans the mirror schedule for bookmarked episodes
+// aired in the last scheduleBackfillWindow and queues immediate checks for
+// any episode with no in-flight check and at least one un-notified bookmark
+// user. It runs at startup and every backfillInterval so episodes missed by
+// nextAiringEpisode (mirror gaps, restarts, finale status flips) are still
+// recovered without waiting for a deploy.
 func (h *Handlers) backfillMissedEpisodes(ctx context.Context, st *notifierState) {
 	now := time.Now()
-	added := 0
+	var candidates []backfillCandidate
 	for page := 1; page <= 20; page++ {
 		qctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		raw, err := h.anilistClient.do(qctx, scheduleBackfillQuery, map[string]any{
@@ -851,24 +904,103 @@ func (h *Handlers) backfillMissedEpisodes(ctx context.Context, st *notifierState
 			if _, exists := entry.checks[row.Episode]; exists {
 				continue
 			}
+			key := backfillKey(row.MediaID, row.Episode)
+			if at, ok := st.handled[key]; ok && now.Sub(at) < notifierHandledRetention {
+				continue
+			}
 			airedAt := time.Unix(int64(row.AiringAt), 0)
 			if airedAt.After(now) {
 				continue
 			}
-			entry.checks[row.Episode] = &episodeCheck{
-				airedAt:     airedAt,
-				nextAttempt: now,
-				giveUpAt:    backfillGiveUpAt(airedAt, now),
-			}
-			added++
+			candidates = append(candidates, backfillCandidate{
+				animeID: row.MediaID, episode: row.Episode, airedAt: airedAt,
+			})
 		}
 		st.mu.Unlock()
 		if !payload.Data.Page.PageInfo.HasNextPage || len(rows) == 0 {
 			break
 		}
 	}
+
+	added := 0
+	for _, cand := range candidates {
+		if ctx.Err() != nil {
+			return
+		}
+		done, err := h.episodeFullyNotified(ctx, cand.animeID, cand.episode)
+		if err != nil {
+			h.log.Warn().Err(err).Int("animeId", cand.animeID).Int("episode", cand.episode).
+				Msg("source notifier: backfill dedupe check failed")
+			continue
+		}
+		key := backfillKey(cand.animeID, cand.episode)
+		st.mu.Lock()
+		if done {
+			st.handled[key] = now
+			st.mu.Unlock()
+			continue
+		}
+		entry, ok := st.book[cand.animeID]
+		if !ok {
+			st.mu.Unlock()
+			continue
+		}
+		if _, exists := entry.checks[cand.episode]; exists {
+			st.mu.Unlock()
+			continue
+		}
+		if at, ok := st.handled[key]; ok && now.Sub(at) < notifierHandledRetention {
+			st.mu.Unlock()
+			continue
+		}
+		entry.checks[cand.episode] = &episodeCheck{
+			airedAt:     cand.airedAt,
+			nextAttempt: now,
+			giveUpAt:    backfillGiveUpAt(cand.airedAt, now),
+		}
+		st.handled[key] = now
+		added++
+		st.mu.Unlock()
+	}
+	st.mu.Lock()
+	st.pruneHandledLocked(now)
+	st.mu.Unlock()
 	if added > 0 {
 		h.log.Info().Int("checks", added).Msg("source notifier: missed episodes queued for backfill")
+	}
+}
+
+// episodeFullyNotified reports whether every current bookmark user already
+// has any wording of this episode's notification.
+func (h *Handlers) episodeFullyNotified(ctx context.Context, animeID, episode int) (bool, error) {
+	users, _, err := h.bookmarkUsers(ctx, animeID)
+	if err != nil {
+		return false, err
+	}
+	if len(users) == 0 {
+		return true, nil
+	}
+	notified, err := h.notifiedUsers(ctx, animeID, episode)
+	if err != nil {
+		return false, err
+	}
+	for _, userID := range users {
+		if !notified[userID] {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func (st *notifierState) pruneHandledLocked(now time.Time) {
+	if len(st.handled) < 20000 {
+		return
+	}
+	cutoff := now.Add(-notifierHandledRetention)
+	for k, at := range st.handled {
+		if at.Before(cutoff) {
+			delete(st.handled, k)
+		}
 	}
 }
 
