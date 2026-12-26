@@ -1631,8 +1631,11 @@ func buildSegmentProxyClient(raw string, log zerolog.Logger) *http.Client {
 	tr := &http.Transport{
 		MaxIdleConnsPerHost:   60,
 		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: segmentProxyHeaderTimeout,
-		ForceAttemptHTTP2:     true,
+		// The residential proxy tunnel stalls HTTP/2 streams (33s+ header
+		// waits measured 2026-12-26) while HTTP/1.1 answers in ~1-2s.
+		ForceAttemptHTTP2: false,
 	}
 	switch u.Scheme {
 	case "http", "https":

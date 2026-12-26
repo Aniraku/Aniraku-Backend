@@ -176,6 +176,12 @@ func TestSegmentProxyClientBoundedTimeout(t *testing.T) {
 	if tr.ResponseHeaderTimeout != segmentProxyHeaderTimeout {
 		t.Errorf("ResponseHeaderTimeout = %v, want %v", tr.ResponseHeaderTimeout, segmentProxyHeaderTimeout)
 	}
+	if tr.ForceAttemptHTTP2 {
+		t.Error("segment proxy transport must stay HTTP/1.1: HTTP/2 through the residential proxy stalls 30s+")
+	}
+	if tr.TLSHandshakeTimeout <= 0 || tr.TLSHandshakeTimeout > 15*time.Second {
+		t.Errorf("TLSHandshakeTimeout = %v, want bounded (0, 15s]", tr.TLSHandshakeTimeout)
+	}
 	if segmentProxyHeaderTimeout*segmentProxyAttempts > 35*time.Second {
 		t.Errorf("worst-case proxy stall %v exceeds ~35s budget", segmentProxyHeaderTimeout*segmentProxyAttempts)
 	}
