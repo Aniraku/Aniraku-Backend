@@ -2,6 +2,7 @@ package v1
 
 import (
 	"testing"
+	"time"
 
 	"github.com/Aniraku/Aniraku-Backend/internal/core"
 )
@@ -44,5 +45,20 @@ func TestHasSources(t *testing.T) {
 	servers = append(servers, core.Server{Name: "playable", Sources: []core.Source{{URL: "https://cdn.example/ep1.m3u8"}}})
 	if !hasSources(servers) {
 		t.Fatal("hasSources returned false with a playable URL")
+	}
+}
+
+func TestInferMissingNextOnlyOnce(t *testing.T) {
+	at := time.Date(2026, 12, 25, 3, 0, 0, 0, time.UTC)
+	book := &showBook{lastSeenNext: 12, lastSeenAt: at}
+	ep, gotAt := book.inferMissingNext()
+	if ep != 12 || !gotAt.Equal(at) {
+		t.Fatalf("first infer = (%d, %v), want (12, %v)", ep, gotAt, at)
+	}
+	if ep, _ := book.inferMissingNext(); ep != 0 {
+		t.Fatalf("second infer = %d, want 0 (no cascade)", ep)
+	}
+	if book.lastSeenNext != 0 {
+		t.Fatalf("lastSeenNext = %d, want cleared", book.lastSeenNext)
 	}
 }

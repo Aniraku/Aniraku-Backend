@@ -549,40 +549,29 @@ func (h *Handlers) refreshOneAiring(ctx context.Context, st *notifierState) {
 	if media.Status != "RELEASING" {
 		return
 	}
-	if media.NextAiringEpisode == nil {
-		// No future airing row known (snapshot edges exhausted or the
-		// mirror nulled a stale next episode): the episode last
-		// observed as upcoming has almost certainly aired. Schedule
-		// its check from the observation time -- one step per refresh
-		// cycle -- instead of staying blind until a future episode
-		// surfaces. The DB notifiedUsers dedupe keeps overlaps safe,
-		// and addCheck's window guard drops ancient observations.
-		if entry.lastSeenNext > 0 {
-			ep := entry.lastSeenNext
-			before := len(entry.checks)
-			addCheck(ep, entry.lastSeenAt)
-			if len(entry.checks) > before {
-				h.log.Info().Int("animeId", target).Int("episode", ep).
-					Time("airedAt", entry.lastSeenAt).
-					Msg("source notifier: aired episode inferred (nextAiringEpisode missing), probe scheduled")
-			}
-			entry.lastSeenNext++
-			entry.lastSeenAt = now
+	next := 0
+	if media.NextAiringEpisode != nil {
+		next = media.NextAiringEpisode.Episode
+		if next > 0 {
+			air := time.Unix(int64(media.NextAiringEpisode.AiringAt), 0)
+			// Upcoming episode (or one whose airtime has passed): schedule
+			// at ITS airtime, never "now", so a stale mirror row cannot keep
+			// sliding a check's give-up deadline forward forever.
+			addCheck(next, air)
 		}
-		return
-	}
-	next := media.NextAiringEpisode.Episode
-	air := time.Unix(int64(media.NextAiringEpisode.AiringAt), 0)
-	if next <= 0 {
-		return
-	}
-
-	// The upcoming episode: schedule its check at ITS airtime + 75 minutes,
-	// straight from AniList (no observation lag).
-	if air.After(now) {
-		addCheck(next, air)
-	} else {
-		addCheck(next, now)
+	} else if ep, at := entry.inferMissingNext(); ep > 0 {
+		// No future airing row known (snapshot edges exhausted or the
+		// mirror nulled a stale next episode): the episode last observed
+		// as upcoming has almost certainly aired. Infer it ONCE -- chaining
+		// increments every refresh cycle fabricated episodes 13..41 for a
+		// show with a broken schedule (anime 214443).
+		before := len(entry.checks)
+		addCheck(ep, at)
+		if len(entry.checks) > before {
+			h.log.Info().Int("animeId", target).Int("episode", ep).
+				Time("airedAt", at).
+				Msg("source notifier: aired episode inferred (nextAiringEpisode missing), probe scheduled")
+		}
 	}
 
 	// Transition detection: we last observed episode `lastSeenNext` as the
@@ -591,7 +580,7 @@ func (h *Handlers) refreshOneAiring(ctx context.Context, st *notifierState) {
 	// This is the check the v1 slot-advance bug lost. AiredAt is bounded by
 	// the observation window, so late restarts (>48h) skip instead of
 	// announcing ancient episodes.
-	if entry.lastSeenNext > 0 && next > entry.lastSeenNext && now.Sub(entry.lastSeenAt) <= 48*time.Hour {
+	if next > 0 && entry.lastSeenNext > 0 && next > entry.lastSeenNext && now.Sub(entry.lastSeenAt) <= 48*time.Hour {
 		for ep := entry.lastSeenNext; ep < next; ep++ {
 			before := len(entry.checks)
 			addCheck(ep, entry.lastSeenAt)
@@ -603,10 +592,12 @@ func (h *Handlers) refreshOneAiring(ctx context.Context, st *notifierState) {
 		}
 	}
 	// Catch-up: latest already-aired episode from the schedule edges.
-	// Covers restarts/first observations that straddle an airtime --
-	// the transition detector needs a prior observation, and the
-	// upcoming-check adder only sees future episodes. addCheck dedups
-	// existing checks and drops airtimes older than the window.
+	// Runs even when nextAiringEpisode is null (finale shows, stale rows),
+	// which the early return used to skip entirely. Covers restarts/first
+	// observations that straddle an airtime -- the transition detector
+	// needs a prior observation, and the upcoming-check adder only sees
+	// future episodes. addCheck dedups existing checks and drops airtimes
+	// older than the window.
 	latestEp, latestAt := 0, time.Time{}
 	for _, e := range media.AiringSchedule.Edges {
 		if e.Node.Episode <= 0 || e.Node.AiringAt <= 0 {
@@ -629,8 +620,10 @@ func (h *Handlers) refreshOneAiring(ctx context.Context, st *notifierState) {
 				Msg("source notifier: aired episode catch-up check scheduled")
 		}
 	}
-	entry.lastSeenNext = next
-	entry.lastSeenAt = now
+	if next > 0 {
+		entry.lastSeenNext = next
+		entry.lastSeenAt = now
+	}
 
 	// Prune checks past their announcement window.
 	for ep, c := range entry.checks {
@@ -638,6 +631,18 @@ func (h *Handlers) refreshOneAiring(ctx context.Context, st *notifierState) {
 			delete(entry.checks, ep)
 		}
 	}
+}
+
+// inferMissingNext returns the episode last observed as upcoming when the
+// mirror drops nextAiringEpisode, and clears the observation so subsequent
+// refreshes cannot fabricate an endless run of never-aired episodes.
+func (s *showBook) inferMissingNext() (int, time.Time) {
+	if s.lastSeenNext <= 0 {
+		return 0, time.Time{}
+	}
+	ep, at := s.lastSeenNext, s.lastSeenAt
+	s.lastSeenNext = 0
+	return ep, at
 }
 
 // sweepDueChecks probes every check whose retry cadence has come due:
