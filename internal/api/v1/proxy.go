@@ -1030,7 +1030,7 @@ func (h *Handlers) Proxy(w http.ResponseWriter, r *http.Request) { // Default: n
 	if ct == "" {
 		ct = "application/octet-stream"
 	}
-	if strings.HasSuffix(pathLower, ".jpg") || strings.HasSuffix(pathLower, ".ts") {
+	if isFlixSegmentURL(parsed) || strings.HasSuffix(pathLower, ".jpg") || strings.HasSuffix(pathLower, ".ts") {
 		if !strings.HasSuffix(pathLower, ".m3u8") && !strings.HasSuffix(pathLower, ".key") {
 			ct = "video/mp2t"
 		}
@@ -1597,7 +1597,7 @@ func buildSegmentRelayClient(raw, key string, log zerolog.Logger) *http.Client {
 		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		MaxIdleConnsPerHost:   60,
 		IdleConnTimeout:       90 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
+		ResponseHeaderTimeout: segmentProxyHeaderTimeout,
 		ForceAttemptHTTP2:     true,
 	}
 	return &http.Client{
@@ -1661,6 +1661,16 @@ func buildSegmentProxyClient(raw string, log zerolog.Logger) *http.Client {
 // gateway/server blips (502/503/504/500). A mid-playback segment that
 // hits one should recover invisibly instead of surfacing as a player
 // ERR_FAILED.
+const (
+	// segmentProxyAttempts / segmentProxyHeaderTimeout bound the worst-case
+	// stall when a residential proxy exit is unhealthy: two 15s header waits
+	// (~30s) instead of three 30s waits (~90s), after which the proxy path
+	// falls through to the direct chain. Normal FlixCloud fetches answer in
+	// 0.3-5s.
+	segmentProxyAttempts      = 2
+	segmentProxyHeaderTimeout = 15 * time.Second
+)
+
 func isRetryableUpstreamStatus(code int) bool {
 	switch code {
 	case http.StatusForbidden, http.StatusTooManyRequests,
@@ -1721,7 +1731,7 @@ func (h *Handlers) doRequest(req *http.Request, https bool) (*http.Response, err
 		// before falling back to the direct chain.
 		var lastErr error
 		lastStatus := 0
-		for attempt := 0; attempt < 3; attempt++ {
+		for attempt := 0; attempt < segmentProxyAttempts; attempt++ {
 			areq := req
 			if attempt > 0 {
 				areq = req.Clone(req.Context())
