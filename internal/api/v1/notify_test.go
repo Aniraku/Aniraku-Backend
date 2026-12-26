@@ -1,6 +1,7 @@
 package v1
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -60,5 +61,33 @@ func TestInferMissingNextOnlyOnce(t *testing.T) {
 	}
 	if book.lastSeenNext != 0 {
 		t.Fatalf("lastSeenNext = %d, want cleared", book.lastSeenNext)
+	}
+}
+
+func TestEpisodeCheckDeadline(t *testing.T) {
+	aired := time.Date(2026, 12, 25, 13, 30, 0, 0, time.UTC)
+	normal := &episodeCheck{airedAt: aired}
+	if got, want := normal.deadline(), aired.Add(notifierGiveUpAfter); !got.Equal(want) {
+		t.Fatalf("normal deadline = %v, want %v", got, want)
+	}
+	backfillAt := aired.Add(25 * time.Hour)
+	backfill := &episodeCheck{airedAt: aired, giveUpAt: backfillAt}
+	if got := backfill.deadline(); !got.Equal(backfillAt) {
+		t.Fatalf("backfill deadline = %v, want %v", got, backfillAt)
+	}
+}
+
+func TestEpisodeNotificationPrefixMatchesWordingVariants(t *testing.T) {
+	prefix := episodeNotificationPrefix(9)
+	for _, msg := range []string{
+		"Episode 9 of Devils' Crest is now available",
+		"Episode 9 of Devils' Crest is now available (Sub & Dub)",
+	} {
+		if !strings.HasPrefix(msg, prefix) {
+			t.Errorf("prefix %q should match %q", prefix, msg)
+		}
+	}
+	if strings.HasPrefix("Episode 90 of Devils' Crest is now available", prefix) {
+		t.Fatal("prefix must not match episode 90")
 	}
 }

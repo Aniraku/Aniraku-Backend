@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,6 +53,15 @@ const (
 	// scheduleAiringWindow limits catch-up: episodes aired longer ago than
 	// this never enter the book (their announcement would be stale news).
 	scheduleAiringWindow = 6 * time.Hour
+	// scheduleBackfillWindow lets the startup backfill announce episodes the
+	// scheduler missed (mirror outages, finale status flips, restarts): the
+	// mirror's Page.airingSchedules has every bookmarked episode aired in
+	// this window, which is probed immediately instead of waiting for
+	// nextAiringEpisode.
+	scheduleBackfillWindow = 48 * time.Hour
+	// notifierBackfillGiveUp bounds retries for backfilled checks; their
+	// airtime is already old, so the normal airedAt+6h deadline is past.
+	notifierBackfillGiveUp = time.Hour
 	// scheduleStaleAfter is how old a book entry's AniList data may get
 	// before the refresher re-queries it.
 	scheduleStaleAfter = 30 * time.Minute
@@ -71,9 +79,17 @@ const (
 type episodeCheck struct {
 	airedAt     time.Time
 	nextAttempt time.Time
+	giveUpAt    time.Time // per-check deadline; zero -> airedAt+notifierGiveUpAfter
 	attempts    int
 	notified    bool
 	dead        bool
+}
+
+func (c *episodeCheck) deadline() time.Time {
+	if !c.giveUpAt.IsZero() {
+		return c.giveUpAt
+	}
+	return c.airedAt.Add(notifierGiveUpAfter)
 }
 
 // showBook is one bookmarked show: its last AniList refresh, airing status,
@@ -162,9 +178,9 @@ func (h *Handlers) sendEpisodeNotifications(ctx context.Context, animeID, episod
 	}
 	if scheduled {
 		// The scheduler already gated freshness by the episode's own airtime
-		// (its check would not exist otherwise); only require the show to
-		// still be airing so a finished or renamed entry never announces.
-		if media.Status != "RELEASING" {
+		// (its check would not exist otherwise). Finale episodes flip the show
+		// to FINISHED the moment they air, so only skip non-airing statuses.
+		if media.Status != "RELEASING" && media.Status != "FINISHED" {
 			return nil
 		}
 	} else {
@@ -194,10 +210,10 @@ func (h *Handlers) sendEpisodeNotifications(ctx context.Context, animeID, episod
 		title = fmt.Sprintf("Anime %d", animeID)
 	}
 
-	// Must match the web client's wording exactly so both writers dedupe
-	// against each other.
+	// Same base wording as the web client; notifiedUsers also treats its
+	// "(Sub & Dub)" variant as already notified so both writers dedupe.
 	message := fmt.Sprintf("Episode %d of %s is now available", episode, title)
-	notified, err := h.notifiedUsers(ctx, animeID, message)
+	notified, err := h.notifiedUsers(ctx, animeID, episode)
 	if err != nil {
 		return err
 	}
@@ -348,15 +364,17 @@ func (h *Handlers) bookmarkUsers(ctx context.Context, animeID int) ([]string, st
 	return userIDs, title, nil
 }
 
-// notifiedUsers returns the set of users who already have this exact
-// notification, so a retry or the web client's writer never doubles it.
-func (h *Handlers) notifiedUsers(ctx context.Context, animeID int, message string) (map[string]bool, error) {
+// notifiedUsers returns the set of users who already have any wording of
+// this episode's notification (the backend's exact message or the web
+// client's "(Sub & Dub)" suffix), so retries and both writers never double
+// it.
+func (h *Handlers) notifiedUsers(ctx context.Context, animeID, episode int) (map[string]bool, error) {
 	const pageSize = 1000
-	filter := strings.ReplaceAll(url.QueryEscape(message), "+", "%20")
+	prefix := episodeNotificationPrefix(episode)
 	notified := make(map[string]bool)
 	for offset := 0; offset < 100*pageSize; offset += pageSize {
-		path := fmt.Sprintf("/rest/v1/notifications?select=user_id&type=eq.new_episode&anime_id=eq.%d&message=eq.%s&order=user_id&limit=%d&offset=%d",
-			animeID, filter, pageSize, offset)
+		path := fmt.Sprintf("/rest/v1/notifications?select=user_id,message&type=eq.new_episode&anime_id=eq.%d&order=user_id&limit=%d&offset=%d",
+			animeID, pageSize, offset)
 		resp, err := h.supabaseServiceRequest(ctx, "GET", path, nil, nil)
 		if err != nil {
 			return nil, err
@@ -367,7 +385,8 @@ func (h *Handlers) notifiedUsers(ctx context.Context, animeID int, message strin
 			return nil, err
 		}
 		var rows []struct {
-			UserID string `json:"user_id"`
+			UserID  string `json:"user_id"`
+			Message string `json:"message"`
 		}
 		err = json.NewDecoder(resp.Body).Decode(&rows)
 		resp.Body.Close()
@@ -375,13 +394,19 @@ func (h *Handlers) notifiedUsers(ctx context.Context, animeID int, message strin
 			return nil, err
 		}
 		for _, row := range rows {
-			notified[row.UserID] = true
+			if strings.HasPrefix(row.Message, prefix) {
+				notified[row.UserID] = true
+			}
 		}
 		if len(rows) < pageSize {
 			break
 		}
 	}
 	return notified, nil
+}
+
+func episodeNotificationPrefix(episode int) string {
+	return fmt.Sprintf("Episode %d of ", episode)
 }
 
 func (h *Handlers) supabaseServiceRequest(ctx context.Context, method, path string, body io.Reader, headers map[string]string) (*http.Response, error) {
@@ -430,6 +455,7 @@ func (h *Handlers) runSourceNotifier(ctx context.Context) {
 		return
 	}
 	h.refreshBookmarks(ctx, st)
+	h.backfillMissedEpisodes(ctx, st)
 	bookmarkTicker := time.NewTicker(5 * time.Minute)
 	refreshTicker := time.NewTicker(scheduleRefreshInterval)
 	sweepTicker := time.NewTicker(time.Minute)
@@ -542,11 +568,12 @@ func (h *Handlers) refreshOneAiring(ctx context.Context, st *notifierState) {
 		if first.Before(now) {
 			first = now // catch-up: probe on the next sweep
 		}
-		entry.checks[ep] = &episodeCheck{airedAt: at, nextAttempt: first}
+		entry.checks[ep] = &episodeCheck{airedAt: at, nextAttempt: first, giveUpAt: at.Add(notifierGiveUpAfter)}
 	}
 
-	// RELEASING only: every branch below exists to announce episodes.
-	if media.Status != "RELEASING" {
+	// RELEASING or FINISHED: finale episodes flip the show to FINISHED the
+	// moment they air, and catch-up must still announce them.
+	if media.Status != "RELEASING" && media.Status != "FINISHED" {
 		return
 	}
 	next := 0
@@ -627,7 +654,7 @@ func (h *Handlers) refreshOneAiring(ctx context.Context, st *notifierState) {
 
 	// Prune checks past their announcement window.
 	for ep, c := range entry.checks {
-		if c.airedAt.Add(scheduleAiringWindow + notifierGiveUpAfter).Before(now) {
+		if c.deadline().Add(scheduleAiringWindow).Before(now) {
 			delete(entry.checks, ep)
 		}
 	}
@@ -665,7 +692,7 @@ func (h *Handlers) sweepDueChecks(ctx context.Context, st *notifierState) {
 	now := time.Now()
 	var due []dueCheck
 	for id, entry := range st.book {
-		if entry.status != "RELEASING" {
+		if entry.status != "" && entry.status != "RELEASING" && entry.status != "FINISHED" {
 			continue
 		}
 		for ep, c := range entry.checks {
@@ -702,7 +729,7 @@ func (h *Handlers) sweepDueChecks(ctx context.Context, st *notifierState) {
 			st.mu.Unlock()
 			continue
 		}
-		if c.airedAt.Add(notifierGiveUpAfter).Before(time.Now()) {
+		if c.deadline().Before(time.Now()) {
 			c.dead = true
 			gaveUp++
 			st.mu.Unlock()
@@ -755,6 +782,94 @@ func (h *Handlers) sweepDueChecks(ctx context.Context, st *notifierState) {
 	}
 	h.log.Info().Int("attempted", attempted).Int("found", found).Int("gaveUp", gaveUp).
 		Msg("source notifier: sweep complete")
+}
+
+// scheduleBackfillQuery pulls every aired episode in a time window from the
+// mirror's schedule index — the same rows the app's schedule page renders
+// (title + airingAt). The notifier uses it to recover episodes it missed
+// (e.g. finales skipped while status was FINISHED, or long-runners whose
+// nextAiringEpisode was blank).
+const scheduleBackfillQuery = `query ($from: Int, $to: Int, $page: Int) {
+  Page(page: $page, perPage: 50) {
+    pageInfo { hasNextPage }
+    airingSchedules(airingAt_greater: $from, airingAt_lesser: $to, sort: [TIME]) {
+      episode
+      airingAt
+      mediaId
+    }
+  }
+}`
+
+type scheduleRow struct {
+	Episode  int `json:"episode"`
+	AiringAt int `json:"airingAt"`
+	MediaID  int `json:"mediaId"`
+}
+
+// backfillMissedEpisodes runs once after the bookmark book loads and queues
+// immediate checks for every bookmarked episode aired in the last
+// scheduleBackfillWindow that has no check yet.
+func (h *Handlers) backfillMissedEpisodes(ctx context.Context, st *notifierState) {
+	now := time.Now()
+	added := 0
+	for page := 1; page <= 20; page++ {
+		qctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		raw, err := h.anilistClient.do(qctx, scheduleBackfillQuery, map[string]any{
+			"from": int(now.Add(-scheduleBackfillWindow).Unix()),
+			"to":   int(now.Unix()),
+			"page": page,
+		})
+		cancel()
+		if err != nil {
+			h.log.Warn().Err(err).Msg("source notifier: schedule backfill failed")
+			return
+		}
+		var payload struct {
+			Data struct {
+				Page struct {
+					PageInfo struct {
+						HasNextPage bool `json:"hasNextPage"`
+					} `json:"pageInfo"`
+					AiringSchedules []scheduleRow `json:"airingSchedules"`
+				} `json:"Page"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			h.log.Warn().Err(err).Msg("source notifier: schedule backfill decode failed")
+			return
+		}
+		rows := payload.Data.Page.AiringSchedules
+		st.mu.Lock()
+		for _, row := range rows {
+			if row.MediaID <= 0 || row.Episode <= 0 || row.AiringAt <= 0 {
+				continue
+			}
+			entry, ok := st.book[row.MediaID]
+			if !ok {
+				continue
+			}
+			if _, exists := entry.checks[row.Episode]; exists {
+				continue
+			}
+			airedAt := time.Unix(int64(row.AiringAt), 0)
+			if airedAt.After(now) {
+				continue
+			}
+			entry.checks[row.Episode] = &episodeCheck{
+				airedAt:     airedAt,
+				nextAttempt: now,
+				giveUpAt:    now.Add(notifierBackfillGiveUp),
+			}
+			added++
+		}
+		st.mu.Unlock()
+		if !payload.Data.Page.PageInfo.HasNextPage || len(rows) == 0 {
+			break
+		}
+	}
+	if added > 0 {
+		h.log.Info().Int("checks", added).Msg("source notifier: missed episodes queued for backfill")
+	}
 }
 
 // bookmarkedAnimeIDs pages through every bookmarked anime ID.
