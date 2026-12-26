@@ -235,7 +235,7 @@ func (p *NiNProvider) buildSourceResult(ctx context.Context, data *ninEpisodeDat
 	// never touches this egress, so it adds latency without adding verdict.
 	if !probePlaylistsLenient(ctx, p.client, master, referer, browserUA) &&
 		!probePlaylistsLenient(ctx, p.client, master, referer, iosSafariUA) {
-		p.log.Info().Str("master", master).Msg("nin: supaplay hls-proxy blocked from this egress, dropping source")
+		p.log.Debug().Str("master", master).Msg("nin: supaplay hls-proxy blocked from this egress, dropping source")
 		return nil
 	}
 	p.learnURLHost(master)

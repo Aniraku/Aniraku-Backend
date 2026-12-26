@@ -306,7 +306,7 @@ func (p *AnvProvider) FindEpisodeSource(ctx context.Context, anilistID string, e
 			// used, no Referer needed (children carry the cookie via the
 			// proxy replay, not via referer).
 			if !probeSegmentsLenient(sCtx, p.client, streamURL, anvBase+"/", browserUA) {
-				p.log.Info().Str("source", s.Label).Str("url", streamURL).
+				p.log.Debug().Str("source", s.Label).Str("url", streamURL).
 					Msg("anv: stream blocked from this egress, dropping source")
 				return
 			}

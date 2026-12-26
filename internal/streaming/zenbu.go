@@ -245,7 +245,7 @@ func (p *ZenbuProvider) FindEpisodeSource(ctx context.Context, anilistID string,
 
 	for i, slot := range slots {
 		if !kept[i] {
-			p.log.Info().Str("anilistId", anilistID).Int("episode", episode).
+			p.log.Debug().Str("anilistId", anilistID).Int("episode", episode).
 				Str("lang", lang).Str("server", slot.name).
 				Msg("zenbu: stream blocked from this egress, dropping slot")
 			continue

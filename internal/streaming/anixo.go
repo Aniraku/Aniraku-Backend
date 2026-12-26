@@ -174,7 +174,7 @@ func (p *AnixoProvider) FindEpisodeSource(ctx context.Context, anilistID string,
 	// actual segment fetch (verified), but the media proxy replays the
 	// headers below anyway, so the probe matches the proxied shape.
 	if !probeSegmentsLenient(ctx, p.client, streamURL, anixoEmbedBase+"/", browserUA) {
-		p.log.Info().Str("anilistId", anilistID).Int("episode", episode).
+		p.log.Debug().Str("anilistId", anilistID).Int("episode", episode).
 			Msg("anixo: stream blocked from this egress, dropping source")
 		return nil, nil
 	}

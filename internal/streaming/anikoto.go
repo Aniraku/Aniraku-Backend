@@ -207,13 +207,13 @@ func (p *AnikotoProvider) megaplayDirectKeys(ctx context.Context, anilistID stri
 	var malRes *SourceResult
 	if malID > 0 && !isMegaPlayRateLimited(aniErr) {
 		if aniErr != nil && isMegaPlayMissing(aniErr) {
-			p.log.Info().Str("anilistId", anilistID).Msg("megaplayDirect: not carried ani-keyed, trying MAL key")
+			p.log.Debug().Str("anilistId", anilistID).Msg("megaplayDirect: not carried ani-keyed, trying MAL key")
 		}
 		malURL := fmt.Sprintf("%s/stream/mal/%d/%d/%s", megaplayBase, malID, episode, lang)
 		var malErr error
 		malRes, malErr = p.megaplayDirectURL(ctx, malURL, fmt.Sprintf("mal=%d", malID))
 		if malErr != nil {
-			p.log.Info().Err(malErr).Str("anilistId", anilistID).Msg("megaplayDirect: MAL key failed")
+			p.log.Debug().Err(malErr).Str("anilistId", anilistID).Msg("megaplayDirect: MAL key failed")
 		}
 	}
 	if aniRes == nil && malRes == nil {
@@ -232,7 +232,7 @@ func (p *AnikotoProvider) megaplayDirectKeys(ctx context.Context, anilistID stri
 	}
 	if malRes != nil && len(malRes.Sources) > 0 {
 		if len(out.Sources) > 0 && malRes.Sources[0].URL == out.Sources[0].URL {
-			p.log.Info().Str("anilistId", anilistID).Msg("megaplayDirect: MAL resolved the same file, keeping Niko only")
+			p.log.Debug().Str("anilistId", anilistID).Msg("megaplayDirect: MAL resolved the same file, keeping Niko only")
 		} else {
 			out.Sources = append(out.Sources, malRes.Sources...)
 			names = append(names, "Momo")
@@ -302,7 +302,7 @@ func megaplayOrigin(embedURL string) string {
 // MAL-keyed) through the shared MegaPlay decrypt + probe chain and builds
 // the SourceResult.
 func (p *AnikotoProvider) megaplayDirectURL(ctx context.Context, embedURL, label string) (*SourceResult, error) {
-	p.log.Info().Str("url", embedURL).Str("key", label).Msg("megaplayDirect: trying")
+	p.log.Debug().Str("url", embedURL).Str("key", label).Msg("megaplayDirect: trying")
 	// Segment-depth probe, not master-depth: megaplay spreads masters and
 	// segments across edges with different Cloudflare policies (observed:
 	// nexabloom master 200 while quavex.top segments 403 on every header
@@ -312,7 +312,7 @@ func (p *AnikotoProvider) megaplayDirectURL(ctx context.Context, embedURL, label
 		return p.probeHLSegments(ctx, f, o)
 	})
 	if err != nil {
-		p.log.Info().Err(err).Str("url", embedURL).Msg("megaplayDirect: resolve failed")
+		p.log.Debug().Err(err).Str("url", embedURL).Msg("megaplayDirect: resolve failed")
 		// Unwrapped: megaplayDirect matches on this error to decide
 		// whether the MAL-keyed page is worth trying; it adds context.
 		return nil, err
@@ -323,7 +323,7 @@ func (p *AnikotoProvider) megaplayDirectURL(ctx context.Context, embedURL, label
 	// Every CDN edge probed blocked from this egress, the media proxy would
 	// 403 too. Return an error so the caller falls through to other providers.
 	if !pOK {
-		p.log.Info().Str("file", file).Msg("megaplay direct: no playable CDN edge from this egress")
+		p.log.Debug().Str("file", file).Msg("megaplay direct: no playable CDN edge from this egress")
 		return nil, fmt.Errorf("CDN blocked manifest")
 	}
 	p.log.Info().Str("file", file).Str("origin", origin).Msg("megaplayDirect: resolved")

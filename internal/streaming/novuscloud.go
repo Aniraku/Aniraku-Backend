@@ -362,7 +362,7 @@ func (p *NovuscloudProvider) resolveMirror(ctx context.Context, id int, episode 
 			ok = probeMediaFileLenient(ctx, p.client, u, p.site+"/", browserUA)
 		}
 		if !ok {
-			p.log.Info().Str("url", u).Str("mirror", server).Msg("novuscloud: source blocked from this egress, dropping")
+			p.log.Debug().Str("url", u).Str("mirror", server).Msg("novuscloud: source blocked from this egress, dropping")
 			continue
 		}
 		p.learnURLHost(u)
@@ -390,7 +390,7 @@ func (p *NovuscloudProvider) resolveMirror(ctx context.Context, id int, episode 
 		// Probe the subtitle track (VTT) before attaching. VTT files are
 		// plain text, not binary media, so they need their own probe.
 		if !probeSubtitleLenient(ctx, p.client, subURL, p.site+"/", browserUA) {
-			p.log.Info().Str("url", subURL).Str("mirror", server).Msg("novuscloud: subtitle blocked from this egress, dropping")
+			p.log.Debug().Str("url", subURL).Str("mirror", server).Msg("novuscloud: subtitle blocked from this egress, dropping")
 			continue
 		}
 		p.learnURLHost(subURL)

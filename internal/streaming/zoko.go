@@ -197,7 +197,7 @@ func (p *ZokoProvider) zokoBuildSourceResult(ctx context.Context, payload *zokoP
 	// cannot reach would 403 through the proxy too, so it is dropped instead
 	// of surfacing a server that can only produce 502s.
 	if !p.probeManifest(ctx, payload.Src) {
-		p.log.Info().Str("source", source).
+		p.log.Debug().Str("source", source).
 			Dur("backoff", zokoManifestGateBackoff).
 			Msg("zoko: manifest blocked from this egress, dropping source")
 		p.manifestBlocked.Store(time.Now().Add(zokoManifestGateBackoff).UnixNano())

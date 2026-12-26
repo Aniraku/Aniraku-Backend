@@ -620,7 +620,7 @@ func (p *AnimeXProvider) resolveProviderCached(ctx context.Context, slug, anilis
 		}
 	}
 	if err != nil {
-		p.log.Info().Err(err).Str("provider", providerID).Msg("animex: provider failed")
+		p.log.Debug().Err(err).Str("provider", providerID).Msg("animex: provider failed")
 	}
 	return res, err
 }
@@ -1198,9 +1198,9 @@ func (p *AnimeXProvider) resolveProvider(ctx context.Context, anilistID string, 
 			}
 		}
 		if !headOK {
-			p.log.Info().Str("provider", providerID).Str("url", directURL).Msg("animex: manifest blocked from this egress, dropping source")
+			p.log.Debug().Str("provider", providerID).Str("url", directURL).Msg("animex: manifest blocked from this egress, dropping source")
 		} else {
-			p.log.Info().Str("provider", providerID).Str("url", directURL).Msg("animex: segments blocked from this egress, dropping source")
+			p.log.Debug().Str("provider", providerID).Str("url", directURL).Msg("animex: segments blocked from this egress, dropping source")
 		}
 		return probeVerdict{}
 	}

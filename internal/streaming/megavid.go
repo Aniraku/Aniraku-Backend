@@ -301,7 +301,7 @@ func (p *MegaVidProvider) resolveKey(ctx context.Context, key, id string, episod
 	}
 	if typ == "hls" {
 		if !probeSegmentsLenient(ctx, p.client, file, referer, browserUA) {
-			p.log.Info().Str("key", key+":"+id).Int("episode", episode).
+			p.log.Debug().Str("key", key+":"+id).Int("episode", episode).
 				Msg("megavid: master blocked from this egress, dropping source")
 			return nil, nil
 		}
