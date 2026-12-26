@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 // FlixCloud segment CDNs (lostdreamland.cc, vault-*.shadowcdn.top,
@@ -136,6 +137,47 @@ func TestSegmentRelayTransportRewrites(t *testing.T) {
 	}
 	if client2 := buildSegmentRelayClient("::bad url", "", zerolog.Nop()); client2 != nil {
 		t.Error("invalid relay URL must yield nil client")
+	}
+}
+
+func TestIsTSContentPath(t *testing.T) {
+	for _, tc := range []struct {
+		u    string
+		want bool
+	}{
+		{"https://lostdreamland.cc/v1/x/seg-0.png", true},
+		{"https://vault-99.shadowcdn.top/_v7/x/seg-0.webp", true},
+		{"https://lostdreamland.cc/subtitles/x/eng_3.ass", false},
+		{"https://lostdreamland.cc/subtitles/x/eng.sup", false},
+		{"https://cdn.example/seg-0.jpg", true},
+		{"https://cdn.example/seg-0.ts", true},
+		{"https://cdn.example/seg-0.m3u8", false},
+		{"https://cdn.example/key.bin", false},
+	} {
+		u, err := url.Parse(tc.u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := isTSContentPath(strings.ToLower(u.Path), u); got != tc.want {
+			t.Errorf("isTSContentPath(%s) = %v, want %v", tc.u, got, tc.want)
+		}
+	}
+}
+
+func TestSegmentProxyClientBoundedTimeout(t *testing.T) {
+	c := buildSegmentProxyClient("http://127.0.0.1:1", zerolog.Nop())
+	if c == nil {
+		t.Fatal("proxy client nil")
+	}
+	tr, ok := c.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport type %T", c.Transport)
+	}
+	if tr.ResponseHeaderTimeout != segmentProxyHeaderTimeout {
+		t.Errorf("ResponseHeaderTimeout = %v, want %v", tr.ResponseHeaderTimeout, segmentProxyHeaderTimeout)
+	}
+	if segmentProxyHeaderTimeout*segmentProxyAttempts > 35*time.Second {
+		t.Errorf("worst-case proxy stall %v exceeds ~35s budget", segmentProxyHeaderTimeout*segmentProxyAttempts)
 	}
 }
 

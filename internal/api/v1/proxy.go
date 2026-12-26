@@ -1030,10 +1030,8 @@ func (h *Handlers) Proxy(w http.ResponseWriter, r *http.Request) { // Default: n
 	if ct == "" {
 		ct = "application/octet-stream"
 	}
-	if isFlixSegmentURL(parsed) || strings.HasSuffix(pathLower, ".jpg") || strings.HasSuffix(pathLower, ".ts") {
-		if !strings.HasSuffix(pathLower, ".m3u8") && !strings.HasSuffix(pathLower, ".key") {
-			ct = "video/mp2t"
-		}
+	if isTSContentPath(pathLower, parsed) {
+		ct = "video/mp2t"
 	}
 	if strings.HasSuffix(pathLower, ".key") {
 		ct = "application/octet-stream"
@@ -1470,6 +1468,20 @@ func isFlixSegmentURL(u *url.URL) bool {
 	return false
 }
 
+// isTSContentPath reports whether the response carries MPEG-TS bytes that
+// the CDN mislabels as an image (.jpg/.ts and FlixCloud's disguised .png/
+// .webp segments on segment-CDN hosts). FlixCloud sidecar subtitles live on
+// the same hosts, so subtitle paths are excluded. Playlists/keys are not TS.
+func isTSContentPath(pathLower string, u *url.URL) bool {
+	if strings.HasSuffix(pathLower, ".m3u8") || strings.HasSuffix(pathLower, ".key") {
+		return false
+	}
+	if isImageSubtitlePath(pathLower) || isSubtitleURL(pathLower) || subtitleContentKind(pathLower, "") != "" {
+		return false
+	}
+	return strings.HasSuffix(pathLower, ".jpg") || strings.HasSuffix(pathLower, ".ts") || isFlixSegmentURL(u)
+}
+
 // isFlixEgressURL widens the segment-egress match beyond the enumerated
 // host suffixes: FlixCloud objects — video segments AND sidecar subtitle
 // files (.ass/.srt on the same rotating CDNs, e.g. fernbucket.cc
@@ -1597,7 +1609,7 @@ func buildSegmentRelayClient(raw, key string, log zerolog.Logger) *http.Client {
 		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		MaxIdleConnsPerHost:   60,
 		IdleConnTimeout:       90 * time.Second,
-		ResponseHeaderTimeout: segmentProxyHeaderTimeout,
+		ResponseHeaderTimeout: 30 * time.Second,
 		ForceAttemptHTTP2:     true,
 	}
 	return &http.Client{
@@ -1619,7 +1631,7 @@ func buildSegmentProxyClient(raw string, log zerolog.Logger) *http.Client {
 	tr := &http.Transport{
 		MaxIdleConnsPerHost:   60,
 		IdleConnTimeout:       90 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
+		ResponseHeaderTimeout: segmentProxyHeaderTimeout,
 		ForceAttemptHTTP2:     true,
 	}
 	switch u.Scheme {
