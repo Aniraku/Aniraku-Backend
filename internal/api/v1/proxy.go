@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -522,7 +523,7 @@ func (h *Handlers) Proxy(w http.ResponseWriter, r *http.Request) { // Default: n
 		if pu, perr := url.Parse(rawURL); perr == nil {
 			LearnHostFromPlaylist(pu.Hostname())
 		}
-		h.log.Info().Str("kroute_resolved", rawURL).Msg("proxy: opaque link resolved")
+		h.log.Debug().Str("kroute_resolved", rawURL).Msg("proxy: opaque link resolved")
 		q := r.URL.Query()
 		q.Del("k")
 		q.Set("url", rawURL)
@@ -1134,8 +1135,13 @@ func (h *Handlers) Proxy(w http.ResponseWriter, r *http.Request) { // Default: n
 	if n, err := io.CopyBuffer(w, resp.Body, buf); err != nil {
 		// The status line is already sent; the client will see a truncated
 		// chunked response. Log it so upstream drops are distinguishable
-		// from nginx/app-level truncation.
-		h.log.Warn().Err(err).Int64("bytes_copied", n).Str("proxy_url", decodedURL).Msg("proxy stream copy aborted")
+		// from nginx/app-level truncation. Client disconnects (seek/cancel)
+		// are normal playback behaviour, not upstream failures.
+		ev := h.log.Warn()
+		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+			ev = h.log.Debug()
+		}
+		ev.Err(err).Int64("bytes_copied", n).Str("proxy_url", decodedURL).Msg("proxy stream copy aborted")
 	}
 }
 
