@@ -20,7 +20,7 @@ jobs:
           set +e   # Don't exit on first failure
 
           ENDPOINTS=(
-            "https://api.aniraku.tech/api/v1/health"
+            "https://api.aniraku.tech/health"
             "https://provider.aniraku.tech/docs"
           )
 
