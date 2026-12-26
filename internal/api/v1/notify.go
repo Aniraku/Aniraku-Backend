@@ -59,8 +59,8 @@ const (
 	// this window, which is probed immediately instead of waiting for
 	// nextAiringEpisode.
 	scheduleBackfillWindow = 48 * time.Hour
-	// notifierBackfillGiveUp bounds retries for backfilled checks; their
-	// airtime is already old, so the normal airedAt+6h deadline is past.
+	// notifierBackfillGiveUp is the minimum retry window for backfilled
+	// checks; fresh episodes keep their normal airedAt+6h deadline.
 	notifierBackfillGiveUp = time.Hour
 	// scheduleStaleAfter is how old a book entry's AniList data may get
 	// before the refresher re-queries it.
@@ -858,7 +858,7 @@ func (h *Handlers) backfillMissedEpisodes(ctx context.Context, st *notifierState
 			entry.checks[row.Episode] = &episodeCheck{
 				airedAt:     airedAt,
 				nextAttempt: now,
-				giveUpAt:    now.Add(notifierBackfillGiveUp),
+				giveUpAt:    backfillGiveUpAt(airedAt, now),
 			}
 			added++
 		}
@@ -870,6 +870,16 @@ func (h *Handlers) backfillMissedEpisodes(ctx context.Context, st *notifierState
 	if added > 0 {
 		h.log.Info().Int("checks", added).Msg("source notifier: missed episodes queued for backfill")
 	}
+}
+
+// backfillGiveUpAt keeps the normal airedAt+6h probing window for freshly
+// aired episodes and grants a shorter minimum window for older ones.
+func backfillGiveUpAt(airedAt, now time.Time) time.Time {
+	deadline := airedAt.Add(notifierGiveUpAfter)
+	if floor := now.Add(notifierBackfillGiveUp); deadline.Before(floor) {
+		return floor
+	}
+	return deadline
 }
 
 // bookmarkedAnimeIDs pages through every bookmarked anime ID.

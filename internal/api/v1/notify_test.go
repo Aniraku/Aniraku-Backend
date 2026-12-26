@@ -91,3 +91,15 @@ func TestEpisodeNotificationPrefixMatchesWordingVariants(t *testing.T) {
 		t.Fatal("prefix must not match episode 90")
 	}
 }
+
+func TestBackfillGiveUpAt(t *testing.T) {
+	now := time.Date(2026, 12, 26, 14, 35, 0, 0, time.UTC)
+	old := now.Add(-25 * time.Hour)
+	if got, want := backfillGiveUpAt(old, now), now.Add(notifierBackfillGiveUp); !got.Equal(want) {
+		t.Fatalf("old episode deadline = %v, want %v", got, want)
+	}
+	fresh := now.Add(-10 * time.Minute)
+	if got, want := backfillGiveUpAt(fresh, now), fresh.Add(notifierGiveUpAfter); !got.Equal(want) {
+		t.Fatalf("fresh episode deadline = %v, want %v", got, want)
+	}
+}
