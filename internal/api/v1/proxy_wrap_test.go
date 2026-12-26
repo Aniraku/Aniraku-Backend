@@ -80,6 +80,24 @@ func TestProxySourcesSubtitlePassthrough(t *testing.T) {
 	}
 }
 
+// wrapSubtitleProxy tags only the links it actually wraps: extension-less
+// sidecars need the hint so the proxy sniffs/normalizes them to WebVTT;
+// already-proxied and relative URLs stay untouched.
+func TestWrapSubtitleProxyHintsOnlyNewLinks(t *testing.T) {
+	got := wrapSubtitleProxy("https://api.aniraku.tech", "https://cdn.example/track", "")
+	if !strings.HasPrefix(got, "https://api.aniraku.tech/api/v1/proxy?url=") || !strings.HasSuffix(got, "&st=1") {
+		t.Fatalf("new subtitle proxy link = %q, want wrapped + st=1", got)
+	}
+	nested := "https://api.aniraku.tech/api/v1/proxy?url=https%3A%2F%2Fcdn.example%2Ftrack&st=1"
+	if got := wrapSubtitleProxy("https://api.aniraku.tech", nested, ""); got != nested {
+		t.Fatalf("already-proxied subtitle mutated: %q", got)
+	}
+	rel := "/subs/track.vtt"
+	if got := wrapSubtitleProxy("https://api.aniraku.tech", rel, ""); got != rel {
+		t.Fatalf("relative subtitle mutated: %q", got)
+	}
+}
+
 // mp4 direct sources (mp4upload, animex variants) wrap through the
 // proxy like hls, never raw, but carry no al (single-audio muxed).
 func TestProxySourcesWrapsMP4WithoutAl(t *testing.T) {

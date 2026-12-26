@@ -129,7 +129,7 @@ func proxySources(r *http.Request, sources []core.Source, headers map[string]str
 				if !playableSubtitle(sub.URL) {
 					continue
 				}
-				sub.URL = proxyMediaURL(proxyBase, sub.URL, headersParam)
+				sub.URL = wrapSubtitleProxy(proxyBase, sub.URL, headersParam)
 				subs = append(subs, sub)
 			}
 			source.Subtitles = subs
@@ -164,6 +164,27 @@ func proxyMediaURL(proxyBase, rawURL, headersParam string) string {
 		return rawURL
 	}
 	return fmt.Sprintf("%s/api/v1/proxy?url=%s&headers=%s", proxyBase, url.QueryEscape(rawURL), headersParam)
+}
+
+// withSubtitleHint tags a proxy link minted for a subtitle track so the proxy
+// sniffs/normalizes it to WebVTT even when the upstream URL has no subtitle
+// extension and answers application/octet-stream (e.g. Miruro sidecars).
+func withSubtitleHint(link string) string {
+	if !strings.Contains(link, "/api/v1/proxy?") {
+		return link
+	}
+	return link + "&st=1"
+}
+
+// wrapSubtitleProxy proxies a raw subtitle URL and tags the new link with the
+// subtitle hint. Relative, non-http and already-proxied URLs pass through
+// untouched, matching proxyMediaURL.
+func wrapSubtitleProxy(proxyBase, rawURL, headersParam string) string {
+	wrapped := proxyMediaURL(proxyBase, rawURL, headersParam)
+	if wrapped == rawURL {
+		return rawURL
+	}
+	return withSubtitleHint(wrapped)
 }
 
 // isKaaHLSSource reports whether an upstream URL is a krussdomi/kaa HLS
@@ -387,7 +408,7 @@ func (h *Handlers) mintSourcesForClient(r *http.Request, servers []core.Server) 
 						continue
 					}
 					if link, err := mintProxyLink(sub.URL, srv.Headers); err == nil {
-						sub.URL = link
+						sub.URL = withSubtitleHint(link)
 					}
 					subs = append(subs, sub)
 				}
@@ -446,7 +467,7 @@ func (h *Handlers) mintStreamSources(r *http.Request, result *core.StreamResult)
 					continue
 				}
 				if link, err := mintProxyLink(sub.URL, result.Headers); err == nil {
-					sub.URL = link
+					sub.URL = withSubtitleHint(link)
 				}
 				subs = append(subs, sub)
 			}
@@ -658,11 +679,14 @@ func (h *Handlers) Proxy(w http.ResponseWriter, r *http.Request) { // Default: n
 	// into a fresh full-body download and playback restarts from the start.
 	// Playlists and keys are excluded, their paths need full bodies (HLS
 	// rewrite / key cache), and neither hls.js nor native HLS ranges them.
+	// Subtitle tracks (tagged st=1 at mint time) are read whole for VTT
+	// conversion even when their URL carries no subtitle extension.
+	subtitleHint := r.URL.Query().Get("st") == "1"
 	if rng := r.Header.Get("Range"); rng != "" {
 		p := strings.ToLower(parsed.Path)
 		// Subtitles are small and must be read whole for VTT conversion;
 		// never forward a Range for them.
-		if !strings.HasSuffix(p, ".m3u8") && !strings.HasSuffix(p, ".m3u") &&
+		if !subtitleHint && !strings.HasSuffix(p, ".m3u8") && !strings.HasSuffix(p, ".m3u") &&
 			!strings.HasSuffix(p, ".key") && !isSubtitleURL(p) && subtitleContentKind(p, "") == "" {
 			req.Header.Set("Range", rng)
 		}
@@ -1017,7 +1041,7 @@ func (h *Handlers) Proxy(w http.ResponseWriter, r *http.Request) { // Default: n
 	// application/octet-stream): players need text/vtt to parse cues and
 	// otherwise download the file. Image-based PGS/SUP subtitles stay
 	// binary; they cannot be converted to text.
-	if isSubtitleURL(pathLower) && !isImageSubtitlePath(pathLower) &&
+	if (subtitleHint || isSubtitleURL(pathLower)) && !isImageSubtitlePath(pathLower) &&
 		(ct == "" || ct == "application/octet-stream" || ct == "application/binary") {
 		ct = "text/vtt; charset=utf-8"
 	}
@@ -1028,7 +1052,7 @@ func (h *Handlers) Proxy(w http.ResponseWriter, r *http.Request) { // Default: n
 	// also means the app never has to replay the CDN Referer/UA itself.
 	if resp.StatusCode == http.StatusOK && !isImageSubtitlePath(pathLower) {
 		kind := subtitleContentKind(pathLower, ct)
-		sniff := kind == "" && isSubtitleURL(pathLower)
+		sniff := kind == "" && (subtitleHint || isSubtitleURL(pathLower))
 		if kind != "" || sniff {
 			body, rerr := io.ReadAll(io.LimitReader(resp.Body, subtitleMaxRead+1))
 			if rerr == nil && len(body) <= subtitleMaxRead {
