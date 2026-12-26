@@ -1030,7 +1030,7 @@ func (h *Handlers) Proxy(w http.ResponseWriter, r *http.Request) { // Default: n
 	if ct == "" {
 		ct = "application/octet-stream"
 	}
-	if isTSContentPath(pathLower, parsed) {
+	if isTSContentPath(pathLower, req) {
 		ct = "video/mp2t"
 	}
 	if strings.HasSuffix(pathLower, ".key") {
@@ -1470,16 +1470,17 @@ func isFlixSegmentURL(u *url.URL) bool {
 
 // isTSContentPath reports whether the response carries MPEG-TS bytes that
 // the CDN mislabels as an image (.jpg/.ts and FlixCloud's disguised .png/
-// .webp segments on segment-CDN hosts). FlixCloud sidecar subtitles live on
+// .webp segments on segment-CDN hosts, including rotated host families
+// matched by the FlixCloud Referer). FlixCloud sidecar subtitles live on
 // the same hosts, so subtitle paths are excluded. Playlists/keys are not TS.
-func isTSContentPath(pathLower string, u *url.URL) bool {
+func isTSContentPath(pathLower string, req *http.Request) bool {
 	if strings.HasSuffix(pathLower, ".m3u8") || strings.HasSuffix(pathLower, ".key") {
 		return false
 	}
 	if isImageSubtitlePath(pathLower) || isSubtitleURL(pathLower) || subtitleContentKind(pathLower, "") != "" {
 		return false
 	}
-	return strings.HasSuffix(pathLower, ".jpg") || strings.HasSuffix(pathLower, ".ts") || isFlixSegmentURL(u)
+	return strings.HasSuffix(pathLower, ".jpg") || strings.HasSuffix(pathLower, ".ts") || isFlixEgressURL(req)
 }
 
 // isFlixEgressURL widens the segment-egress match beyond the enumerated

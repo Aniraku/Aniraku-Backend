@@ -142,24 +142,28 @@ func TestSegmentRelayTransportRewrites(t *testing.T) {
 
 func TestIsTSContentPath(t *testing.T) {
 	for _, tc := range []struct {
-		u    string
-		want bool
+		u       string
+		referer string
+		want    bool
 	}{
-		{"https://lostdreamland.cc/v1/x/seg-0.png", true},
-		{"https://vault-99.shadowcdn.top/_v7/x/seg-0.webp", true},
-		{"https://lostdreamland.cc/subtitles/x/eng_3.ass", false},
-		{"https://lostdreamland.cc/subtitles/x/eng.sup", false},
-		{"https://cdn.example/seg-0.jpg", true},
-		{"https://cdn.example/seg-0.ts", true},
-		{"https://cdn.example/seg-0.m3u8", false},
-		{"https://cdn.example/key.bin", false},
+		{"https://lostdreamland.cc/v1/x/seg-0.png", "", true},
+		{"https://vault-99.shadowcdn.top/_v7/x/seg-0.webp", "", true},
+		{"https://rotated.ferncdn.example/v1/x/seg-0.webp", "https://flixcloud.cc/", true},
+		{"https://rotated.ferncdn.example/v1/x/seg-0.png", "", false},
+		{"https://lostdreamland.cc/subtitles/x/eng_3.ass", "https://flixcloud.cc/", false},
+		{"https://rotated.ferncdn.example/subtitles/x/eng_3.ass", "https://flixcloud.cc/", false},
+		{"https://lostdreamland.cc/subtitles/x/eng.sup", "https://flixcloud.cc/", false},
+		{"https://cdn.example/seg-0.jpg", "", true},
+		{"https://cdn.example/seg-0.ts", "", true},
+		{"https://cdn.example/seg-0.m3u8", "", false},
+		{"https://cdn.example/key.bin", "", false},
 	} {
-		u, err := url.Parse(tc.u)
-		if err != nil {
-			t.Fatal(err)
+		req := httptest.NewRequest("GET", tc.u, nil)
+		if tc.referer != "" {
+			req.Header.Set("Referer", tc.referer)
 		}
-		if got := isTSContentPath(strings.ToLower(u.Path), u); got != tc.want {
-			t.Errorf("isTSContentPath(%s) = %v, want %v", tc.u, got, tc.want)
+		if got := isTSContentPath(strings.ToLower(req.URL.Path), req); got != tc.want {
+			t.Errorf("isTSContentPath(%s, ref=%q) = %v, want %v", tc.u, tc.referer, got, tc.want)
 		}
 	}
 }
