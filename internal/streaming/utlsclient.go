@@ -53,6 +53,7 @@ func newChromeTLSClient(timeout time.Duration) *http.Client {
 		Control: netguard.Control,
 	}
 	transport := &http2.Transport{
+		IdleConnTimeout: 90 * time.Second,
 		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
 			raw, err := dialer.DialContext(ctx, "tcp4", addr)
 			if err != nil {

@@ -42,6 +42,7 @@ var (
 type cacheEntry struct {
 	value     any
 	expiresAt time.Time
+	size      int64
 }
 
 // --- Episode metadata cache (per-anime, survives across requests) ---
@@ -319,26 +320,66 @@ func cached(key string, ttl time.Duration, loader func() (any, error)) (any, err
 	if err != nil {
 		return nil, err
 	}
-	responseCache.Store(key, cacheEntry{value: val, expiresAt: time.Now().Add(ttl)})
+	responseCache.Store(key, cacheEntry{value: val, expiresAt: time.Now().Add(ttl), size: estimateCacheBytes(val, 12)})
 	evictResponseCacheIfNeeded()
 	return val, nil
 }
 
-// maxResponseCacheEntries bounds the generic loader cache: expired keys are
-// only deleted when re-read, so entries nobody asks for again would
-// otherwise live for the process lifetime. Eviction is behavior-preserving,
-// a dropped entry is just a cache miss and the loader re-runs.
-const maxResponseCacheEntries = 5000
+// maxResponseCacheEntries / maxResponseCacheBytes bound the generic loader
+// cache: expired keys are only deleted when re-read, and decoded TMDB season
+// payloads are large, so a count cap alone still allowed hundreds of MB to
+// accumulate. Eviction is behavior-preserving: a dropped entry is just a
+// cache miss and the loader re-runs.
+const (
+	maxResponseCacheEntries = 5000
+	maxResponseCacheBytes   = 64 << 20
+)
+
+// estimateCacheBytes approximates the heap footprint of decoded JSON without
+// serializing it. Enough to enforce a byte budget on the shared loader cache.
+func estimateCacheBytes(v any, depth int) int64 {
+	if depth <= 0 {
+		return 64
+	}
+	switch x := v.(type) {
+	case nil:
+		return 0
+	case string:
+		return int64(len(x))
+	case []byte:
+		return int64(len(x))
+	case bool:
+		return 1
+	case float64, float32, int, int64, int32, uint64, uint32, json.Number:
+		return 8
+	case []any:
+		total := int64(24)
+		for _, e := range x {
+			total += 16 + estimateCacheBytes(e, depth-1)
+		}
+		return total
+	case map[string]any:
+		total := int64(48)
+		for k, e := range x {
+			total += int64(len(k)) + 16 + estimateCacheBytes(e, depth-1)
+		}
+		return total
+	default:
+		return 128
+	}
+}
 
 // evictResponseCacheIfNeeded drops expired entries and trims the cache to
-// maxResponseCacheEntries, earliest-expiring first. Runs on the store
-// (cache-miss) path only, so the scan never touches hot reads.
+// maxResponseCacheEntries / maxResponseCacheBytes, earliest-expiring first.
+// Runs on the store (cache-miss) path only, so the scan never touches hot reads.
 func evictResponseCacheIfNeeded() {
 	count := 0
+	var total int64
 	now := time.Now()
 	type aged struct {
 		key     any
 		expires time.Time
+		size    int64
 	}
 	var fresh []aged
 	var expired []any
@@ -352,19 +393,29 @@ func evictResponseCacheIfNeeded() {
 			expired = append(expired, k)
 			return true
 		}
+		size := e.size
+		if size <= 0 {
+			size = estimateCacheBytes(e.value, 12)
+		}
 		count++
-		fresh = append(fresh, aged{key: k, expires: e.expiresAt})
+		total += size
+		fresh = append(fresh, aged{key: k, expires: e.expiresAt, size: size})
 		return true
 	})
 	for _, k := range expired {
 		responseCache.Delete(k)
 	}
-	if count <= maxResponseCacheEntries {
+	if count <= maxResponseCacheEntries && total <= maxResponseCacheBytes {
 		return
 	}
 	sort.Slice(fresh, func(i, j int) bool { return fresh[i].expires.Before(fresh[j].expires) })
-	for _, a := range fresh[:count-maxResponseCacheEntries] {
+	for _, a := range fresh {
+		if count <= maxResponseCacheEntries && total <= maxResponseCacheBytes {
+			break
+		}
 		responseCache.Delete(a.key)
+		count--
+		total -= a.size
 	}
 }
 
@@ -1224,7 +1275,7 @@ func fetchTmdbSeasonFresh(ctx context.Context, client *http.Client, token string
 	if err != nil {
 		return nil, err
 	}
-	responseCache.Store(key, cacheEntry{value: m, expiresAt: time.Now().Add(seasonFreshTTL)})
+	responseCache.Store(key, cacheEntry{value: m, expiresAt: time.Now().Add(seasonFreshTTL), size: estimateCacheBytes(m, 12)})
 	return m, nil
 }
 

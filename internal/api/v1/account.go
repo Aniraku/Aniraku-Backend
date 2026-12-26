@@ -7,12 +7,9 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
-
-	"github.com/Aniraku/Aniraku-Backend/internal/metadata/anilist"
 
 	"github.com/Aniraku/Aniraku-Backend/internal/auth"
 )
@@ -161,108 +158,6 @@ func (h *Handlers) AdminStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.respondJSON(w, http.StatusOK, json.RawMessage(body))
-}
-
-func (h *Handlers) Search(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query().Get("q")
-	if q == "" {
-		h.respondError(w, http.StatusBadRequest, "query parameter 'q' is required")
-		return
-	}
-
-	page := parsePageParam(r, 1)
-	perPage := parsePerPageParam(r, 20)
-
-	if strings.EqualFold(q, "uncensored") {
-		results, err := h.browseAdult(r.Context(), page, perPage)
-		if err != nil {
-			h.log.Warn().Err(err).Msg("adult search failed")
-			h.respondError(w, http.StatusBadGateway, "search failed")
-			return
-		}
-		for i := range results.Data.Page.Media {
-			suffixTitle(&results.Data.Page.Media[i].Title, "Uncensored")
-		}
-		h.respondJSON(w, http.StatusOK, map[string]any{
-			"query":    q,
-			"results":  results.Data.Page.Media,
-			"pageInfo": results.Data.Page.PageInfo,
-		})
-		return
-	}
-
-	// If filter params are present, use Browse with the search term for richer suggestions
-	genres := r.URL.Query()["genre"]
-	formats := r.URL.Query()["format"]
-	statuses := r.URL.Query()["status"]
-	if len(genres) > 0 || len(formats) > 0 || len(statuses) > 0 {
-		filters := anilist.BrowseFilters{
-			Genre:  genres,
-			Format: formats,
-			Status: statuses,
-			Search: q,
-			Sort:   "SEARCH_MATCH",
-		}
-		results, err := h.browseAniList(r.Context(), filters, page, perPage)
-		if err != nil {
-			h.log.Warn().Err(err).Str("query", q).Msg("anilist filtered search failed, falling back to jikan")
-			results, err = h.mal.Browse(r.Context(), filters, page, perPage)
-			if err == nil {
-				// Jikan results are MAL-keyed; rekey onto AniList IDs so the
-				// watch flow (stream/episodes) works unchanged.
-				if nerr := h.normalizeSearchResults(r.Context(), results.Data.Page.Media); nerr != nil {
-					h.log.Warn().Err(nerr).Msg("failed to normalize jikan browse results")
-				}
-			}
-		}
-		if err != nil {
-			h.log.Warn().Err(err).Str("query", q).Msg("filtered search failed")
-			h.respondError(w, http.StatusBadGateway, "search failed")
-			return
-		}
-		for i := range results.Data.Page.Media {
-			if results.Data.Page.Media[i].IsAdult {
-				suffixTitle(&results.Data.Page.Media[i].Title, "Uncensored")
-			}
-		}
-		h.respondJSON(w, http.StatusOK, map[string]any{
-			"query":    q,
-			"results":  results.Data.Page.Media,
-			"pageInfo": results.Data.Page.PageInfo,
-		})
-		return
-	}
-
-	results, err := h.mal.Search(r.Context(), q, page, perPage)
-	if err != nil {
-		h.log.Warn().Err(err).Str("query", q).Msg("jikan search failed, falling back to anilist")
-		// fallback: use AniList search via browseAniList with search term
-		fallbackFilters := anilist.BrowseFilters{Search: q, Sort: "SEARCH_MATCH"}
-		results, err = h.browseAniList(r.Context(), fallbackFilters, page, perPage)
-	} else {
-		// Jikan results are MAL-keyed; rekey onto AniList IDs so the watch
-		// flow (stream/episodes) works unchanged.
-		if nerr := h.normalizeSearchResults(r.Context(), results.Data.Page.Media); nerr != nil {
-			h.log.Warn().Err(nerr).Msg("failed to normalize jikan search results")
-		}
-	}
-	if err != nil {
-		h.log.Warn().Err(err).Str("query", q).Msg("search failed")
-		h.respondError(w, http.StatusBadGateway, "search failed")
-		return
-	}
-
-	for i := range results.Data.Page.Media {
-		if results.Data.Page.Media[i].IsAdult {
-			suffixTitle(&results.Data.Page.Media[i].Title, "Uncensored")
-		}
-	}
-
-	h.respondJSON(w, http.StatusOK, map[string]any{
-		"query":    q,
-		"results":  results.Data.Page.Media,
-		"pageInfo": results.Data.Page.PageInfo,
-	})
 }
 
 // ImportMAL and ImportAniList are implemented in importexport.go.

@@ -83,6 +83,28 @@ type hentaiEntry struct {
 	expires  time.Time
 }
 
+const maxHentaiCacheEntries = 2048
+
+func (m *Manager) rememberHentai(animeID int, isHentai bool) {
+	now := time.Now()
+	m.hentaiMu.Lock()
+	defer m.hentaiMu.Unlock()
+	if len(m.hentaiCache) >= maxHentaiCacheEntries {
+		for id, e := range m.hentaiCache {
+			if now.After(e.expires) {
+				delete(m.hentaiCache, id)
+			}
+		}
+		for id := range m.hentaiCache {
+			if len(m.hentaiCache) < maxHentaiCacheEntries {
+				break
+			}
+			delete(m.hentaiCache, id)
+		}
+	}
+	m.hentaiCache[animeID] = hentaiEntry{isHentai: isHentai, expires: now.Add(10 * time.Minute)}
+}
+
 // SetHostLearner registers the callback that receives provider-verified hosts.
 func (m *Manager) SetHostLearner(fn func(host string)) {
 	m.LearnHost = fn
@@ -242,9 +264,7 @@ func (m *Manager) isHentaiTitle(ctx context.Context, animeID int) bool {
 		}
 	}
 
-	m.hentaiMu.Lock()
-	m.hentaiCache[animeID] = hentaiEntry{isHentai: isHentai, expires: time.Now().Add(10 * time.Minute)}
-	m.hentaiMu.Unlock()
+	m.rememberHentai(animeID, isHentai)
 	return isHentai
 }
 

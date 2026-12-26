@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Aniraku/Aniraku-Backend/internal/core"
@@ -64,6 +65,7 @@ type anilistClient struct {
 	client      *http.Client
 	endpoint    string
 	cache       sync.Map
+	cacheBytes  atomic.Int64
 	cacheTTL    time.Duration
 	maxRetries  int
 	baseDelay   time.Duration
@@ -246,6 +248,11 @@ const (
 	// anilistCacheMaxEntries caps the cache regardless of age, so even a
 	// flood of unique queries cannot grow it without bound.
 	anilistCacheMaxEntries = 5000
+	// anilistCacheMaxBytes bounds total cached GraphQL response bytes: a
+	// count cap alone allowed thousands of large browse payloads to hold
+	// hundreds of MB. Entries larger than MaxEntryBytes are not cached.
+	anilistCacheMaxBytes      = 64 << 20
+	anilistCacheMaxEntryBytes = 2 << 20
 )
 
 // evictStale drops entries older than anilistCacheTTL. Called from the
@@ -255,33 +262,45 @@ func (c *anilistClient) evictStale() {
 		entry, ok := v.(anilistCacheEntry)
 		if ok && time.Since(entry.fetchedAt) > anilistCacheTTL {
 			c.cache.Delete(k)
+			c.cacheBytes.Add(-int64(len(entry.data)))
 		}
 		return true
 	})
 }
 
-// evictOldest trims the cache back to anilistCacheMaxEntries by dropping the
-// oldest entries first. Only reached when the cap is exceeded (rare), so the
-// O(n log n) snapshot is acceptable.
+// evictOldest trims the cache back to anilistCacheMaxEntries and
+// anilistCacheMaxBytes by dropping the oldest entries first. Only reached
+// when a cap is exceeded, so the O(n log n) snapshot is acceptable.
 func (c *anilistClient) evictOldest() {
 	type aged struct {
 		key       any
 		fetchedAt time.Time
+		size      int64
 	}
 	entries := make([]aged, 0, 64)
+	var total int64
 	c.cache.Range(func(k, v any) bool {
 		if entry, ok := v.(anilistCacheEntry); ok {
-			entries = append(entries, aged{key: k, fetchedAt: entry.fetchedAt})
+			size := int64(len(entry.data))
+			entries = append(entries, aged{key: k, fetchedAt: entry.fetchedAt, size: size})
+			total += size
 		}
 		return true
 	})
-	if len(entries) <= anilistCacheMaxEntries {
+	if len(entries) <= anilistCacheMaxEntries && total <= anilistCacheMaxBytes {
 		return
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].fetchedAt.Before(entries[j].fetchedAt) })
-	for i := 0; i < len(entries)-anilistCacheMaxEntries; i++ {
-		c.cache.Delete(entries[i].key)
+	count := len(entries)
+	for _, e := range entries {
+		if count <= anilistCacheMaxEntries && total <= anilistCacheMaxBytes {
+			break
+		}
+		c.cache.Delete(e.key)
+		count--
+		total -= e.size
 	}
+	c.cacheBytes.Store(total)
 }
 
 func (c *anilistClient) do(ctx context.Context, query string, variables map[string]any) ([]byte, error) {
@@ -428,7 +447,12 @@ func (c *anilistClient) do(ctx context.Context, query string, variables map[stri
 			c.h.anilistCircuit.recordSuccess()
 		}
 		RecordAnilistUpstream(true)
-		c.cache.Store(cacheKey, anilistCacheEntry{data: respBody, fetchedAt: time.Now()})
+		if len(respBody) <= anilistCacheMaxEntryBytes {
+			c.cache.Store(cacheKey, anilistCacheEntry{data: respBody, fetchedAt: time.Now()})
+			if c.cacheBytes.Add(int64(len(respBody))) > anilistCacheMaxBytes {
+				c.evictOldest()
+			}
+		}
 
 		return respBody, nil
 	}

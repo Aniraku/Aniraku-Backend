@@ -52,9 +52,9 @@ type browseCacheEntry struct {
 // ~60 req/min (AniList's documented limit is 90/min per IP) so bursts from
 // parallel page-load requests never trigger upstream 429s in the first place.
 
-// resolveMalIDsToAniList maps a batch of MyAnimeList IDs (as returned by the
-// Jikan search/browse fallback) to AniList IDs in a single GraphQL round trip
-// via the idMal_in filter. IDs without a mapping are omitted from the result.
+// resolveMalIDsToAniList maps a batch of MyAnimeList IDs (e.g. from a MAL
+// list import) to AniList IDs in a single GraphQL round trip via the idMal_in
+// filter. IDs without a mapping are omitted from the result.
 func (h *Handlers) resolveMalIDsToAniList(ctx context.Context, malIDs []int) (map[int]int, error) {
 	mapped := map[int]int{}
 	if len(malIDs) == 0 {
@@ -85,31 +85,6 @@ func (h *Handlers) resolveMalIDsToAniList(ctx context.Context, malIDs []int) (ma
 		}
 	}
 	return mapped, nil
-}
-
-// normalizeSearchResults rekeys Jikan search/browse results onto AniList IDs.
-// Jikan results carry the MAL ID in Media.ID; every downstream consumer (stream,
-// episodes, dub check, relations) is AniList-keyed, so conversion happens once
-// here at the search boundary instead of at each consumer.
-func (h *Handlers) normalizeSearchResults(ctx context.Context, media []anilist.Anime) error {
-	malIDs := make([]int, 0, len(media))
-	for i := range media {
-		if media[i].ID > 0 {
-			malIDs = append(malIDs, media[i].ID)
-		}
-	}
-	mapped, err := h.resolveMalIDsToAniList(ctx, malIDs)
-	if err != nil {
-		return err
-	}
-	for i := range media {
-		if anilistID, ok := mapped[media[i].ID]; ok {
-			malID := media[i].ID
-			media[i].ID = anilistID
-			media[i].IDMal = &malID
-		}
-	}
-	return nil
 }
 
 func (h *Handlers) getAnimeFromAniList(ctx context.Context, id int) (*anilist.Anime, error) {
@@ -187,25 +162,6 @@ func (h *Handlers) GetAnime(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.respondJSON(w, http.StatusOK, media)
-}
-
-func suffixTitle(t *anilist.Title, suffix string) {
-	if t.Romaji != nil && *t.Romaji != "" {
-		v := *t.Romaji + " " + suffix
-		t.Romaji = &v
-	}
-	if t.English != nil && *t.English != "" {
-		v := *t.English + " " + suffix
-		t.English = &v
-	}
-	if t.Native != nil && *t.Native != "" {
-		v := *t.Native + " " + suffix
-		t.Native = &v
-	}
-	if t.UserPreferred != nil && *t.UserPreferred != "" {
-		v := *t.UserPreferred + " " + suffix
-		t.UserPreferred = &v
-	}
 }
 
 type episodesCacheEntry struct {
@@ -686,206 +642,6 @@ func (h *Handlers) GetEpisodes(w http.ResponseWriter, r *http.Request) {
 	w.Write(body)
 }
 
-func (h *Handlers) GetSchedule(w http.ResponseWriter, r *http.Request) {
-	page := parsePageParam(r, 1)
-	perPage := parsePerPageParam(r, 50)
-
-	results, err := h.mal.GetSchedule(r.Context(), page, perPage)
-	if err != nil {
-		h.respondJSON(w, http.StatusOK, map[string]any{"schedule": []any{}, "pageInfo": anilist.PageInfo{}})
-		return
-	}
-
-	type scheduleItem struct {
-		ID       int    `json:"id"`
-		Title    any    `json:"title"`
-		Cover    any    `json:"coverImage"`
-		Format   string `json:"format"`
-		Episode  int    `json:"episode"`
-		AiringAt int    `json:"airingAt"`
-		Day      string `json:"day"`
-	}
-
-	items := []scheduleItem{}
-	for _, m := range results.Data.Page.Media {
-		if m.NextAiringEpisode == nil {
-			continue
-		}
-		t := time.Unix(int64(m.NextAiringEpisode.AiringAt), 0)
-		items = append(items, scheduleItem{
-			ID:       m.ID,
-			Title:    m.Title,
-			Cover:    m.CoverImage,
-			Format:   m.Format,
-			Episode:  m.NextAiringEpisode.Episode,
-			AiringAt: m.NextAiringEpisode.AiringAt,
-			Day:      t.Weekday().String(),
-		})
-	}
-
-	h.respondJSON(w, http.StatusOK, map[string]any{
-		"schedule": items,
-		"pageInfo": results.Data.Page.PageInfo,
-	})
-}
-
-func (h *Handlers) GetSimilar(w http.ResponseWriter, r *http.Request) {
-	idStr := chi.URLParam(r, "id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		h.respondError(w, http.StatusBadRequest, "invalid anime ID")
-		return
-	}
-
-	page := parsePageParam(r, 1)
-	perPage := parsePerPageParam(r, 12)
-
-	// ponytail: AniList first (get genres, then search by genre), Jikan fallback
-	anime, anilistErr := h.getAnimeFromAniList(r.Context(), id)
-	if anilistErr == nil && len(anime.Genres) > 0 {
-		filters := anilist.BrowseFilters{
-			Genre: anime.Genres[:1],
-			Sort:  "SCORE_DESC",
-		}
-		results, err := h.browseAniList(r.Context(), filters, page, perPage)
-		if err == nil {
-			// filter out the original anime
-			var filtered []anilist.Anime
-			for _, m := range results.Data.Page.Media {
-				if m.ID != id {
-					filtered = append(filtered, m)
-				}
-			}
-			if len(filtered) > perPage {
-				filtered = filtered[:perPage]
-			}
-			results.Data.Page.Media = filtered
-			h.respondJSON(w, http.StatusOK, map[string]any{
-				"media":    results.Data.Page.Media,
-				"pageInfo": results.Data.Page.PageInfo,
-			})
-			return
-		}
-		h.log.Warn().Err(err).Int("id", id).Msg("anilist similar failed, falling back to jikan")
-	}
-
-	results, err := h.mal.GetSimilar(r.Context(), id, page, perPage)
-	if err != nil {
-		h.log.Warn().Err(err).Int("id", id).Msg("failed to fetch similar anime")
-		h.respondError(w, http.StatusBadGateway, "failed to fetch similar anime")
-		return
-	}
-
-	h.respondJSON(w, http.StatusOK, map[string]any{
-		"media":    results.Data.Page.Media,
-		"pageInfo": results.Data.Page.PageInfo,
-	})
-}
-
-func (h *Handlers) GetTrending(w http.ResponseWriter, r *http.Request) {
-	page := parsePageParam(r, 1)
-	perPage := parsePerPageParam(r, 20)
-
-	// ponytail: AniList first, Jikan fallback
-	results, err := h.trendingAniList(r.Context(), page, perPage)
-	if err != nil {
-		h.log.Warn().Err(err).Msg("anilist trending failed, falling back to jikan")
-		results, err = h.mal.GetTrending(r.Context(), page, perPage)
-		if err != nil {
-			h.log.Warn().Err(err).Msg("jikan trending also failed")
-			h.respondError(w, http.StatusBadGateway, "failed to fetch trending")
-			return
-		}
-	}
-
-	for i := range results.Data.Page.Media {
-		if results.Data.Page.Media[i].IsAdult {
-			suffixTitle(&results.Data.Page.Media[i].Title, "Uncensored")
-		}
-	}
-
-	h.respondJSON(w, http.StatusOK, results.Data.Page.Media)
-}
-
-func (h *Handlers) GetSeasonal(w http.ResponseWriter, r *http.Request) {
-	h.respondJSON(w, http.StatusOK, []any{})
-}
-
-func (h *Handlers) Browse(w http.ResponseWriter, r *http.Request) {
-	page := parsePageParam(r, 1)
-	perPage := parsePerPageParam(r, 20)
-
-	filters := anilist.BrowseFilters{
-		Genre:  r.URL.Query()["genre"],
-		Format: r.URL.Query()["format"],
-		Status: r.URL.Query()["status"],
-		Season: r.URL.Query().Get("season"),
-		Sort:   r.URL.Query().Get("sort"),
-		Search: r.URL.Query().Get("search"),
-	}
-	if y := r.URL.Query().Get("year"); y != "" {
-		filters.Year, _ = strconv.Atoi(y)
-	}
-
-	isNSFW := false
-	for _, g := range filters.Genre {
-		if strings.EqualFold(g, "NSFW") {
-			isNSFW = true
-			break
-		}
-	}
-
-	if isNSFW {
-		results, err := h.browseAdult(r.Context(), page, 50)
-		if err != nil {
-			h.log.Warn().Err(err).Msg("adult browse failed")
-			h.respondError(w, http.StatusBadGateway, "adult browse failed")
-			return
-		}
-		for i := range results.Data.Page.Media {
-			suffixTitle(&results.Data.Page.Media[i].Title, "Uncensored")
-		}
-		h.respondJSON(w, http.StatusOK, map[string]any{
-			"media":    results.Data.Page.Media,
-			"pageInfo": results.Data.Page.PageInfo,
-		})
-		return
-	}
-
-	// ponytail: AniList first (fast, reliable), Jikan fallback (slow, 502-prone)
-	results, err := h.browseAniList(r.Context(), filters, page, perPage)
-	if err != nil {
-		h.log.Warn().Err(err).Msg("anilist browse failed, falling back to jikan")
-		results, err = h.mal.Browse(r.Context(), filters, page, perPage)
-		if err != nil {
-			h.log.Warn().Err(err).Msg("jikan browse also failed")
-			h.respondError(w, http.StatusBadGateway, "browse failed")
-			return
-		}
-	}
-
-	for i := range results.Data.Page.Media {
-		if results.Data.Page.Media[i].IsAdult {
-			suffixTitle(&results.Data.Page.Media[i].Title, "Uncensored")
-		}
-	}
-
-	h.respondJSON(w, http.StatusOK, map[string]any{
-		"media":    results.Data.Page.Media,
-		"pageInfo": results.Data.Page.PageInfo,
-	})
-}
-
-func (h *Handlers) GetGenres(w http.ResponseWriter, r *http.Request) {
-	genres, err := h.mal.GetGenres(r.Context())
-	if err != nil {
-		h.log.Warn().Err(err).Msg("failed to fetch genres")
-		h.respondError(w, http.StatusBadGateway, "failed to fetch genres")
-		return
-	}
-	h.respondJSON(w, http.StatusOK, genres)
-}
-
 func (h *Handlers) GetRelations(w http.ResponseWriter, r *http.Request) {
 	idStr := chi.URLParam(r, "id")
 	anilistID, err := strconv.Atoi(idStr)
@@ -1076,31 +832,5 @@ func (h *Handlers) browseAniList(ctx context.Context, filters anilist.BrowseFilt
 
 	// Cache the result
 	h.browseCache.Store(cacheKey, browseCacheEntry{data: &result, fetchedAt: time.Now()})
-	return &result, nil
-}
-
-func (h *Handlers) browseAdult(ctx context.Context, page, perPage int) (*anilist.BrowseResponse, error) {
-	query := `query ($page: Int, $perPage: Int) {
-		Page(page: $page, perPage: $perPage) {
-			pageInfo { total lastPage hasNextPage currentPage perPage }
-			media(type: ANIME, isAdult: true, sort: POPULARITY_DESC) {
-				id title { romaji english native userPreferred }
-				coverImage { extraLarge large medium color }
-				bannerImage format status episodes averageScore popularity season seasonYear genres isAdult
-			}
-		}
-	}`
-	raw, err := h.anilistClient.do(ctx, query, map[string]any{
-		"page":    page,
-		"perPage": perPage,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	var result anilist.BrowseResponse
-	if err := json.Unmarshal(raw, &result); err != nil {
-		return nil, err
-	}
 	return &result, nil
 }

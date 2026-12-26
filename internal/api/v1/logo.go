@@ -28,6 +28,28 @@ type logoCacheEntry struct {
 
 var logoCache sync.Map // anime id -> logoCacheEntry
 
+const logoCacheMaxEntries = 4096
+
+func pruneLogoCache() {
+	now := time.Now()
+	logoCache.Range(func(k, v any) bool {
+		entry, ok := v.(logoCacheEntry)
+		if !ok {
+			logoCache.Delete(k)
+			return true
+		}
+		ttl := logoPositiveTTL
+		if entry.miss {
+			ttl = logoNegativeTTL
+		}
+		if now.Sub(entry.at) >= ttl {
+			logoCache.Delete(k)
+		}
+		return true
+	})
+	trimSyncMapCount(&logoCache, logoCacheMaxEntries)
+}
+
 // GetAnimeLogo serves the title logo (wordmark) for an AniList ID. The ID
 // must exist on AniList first; the logo is then mapped to TMDB through the
 // same mapping the episode fetcher uses, falling back to a TMDB title

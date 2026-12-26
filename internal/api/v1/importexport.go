@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1905,6 +1906,7 @@ func (h *Handlers) ExportMAL(w http.ResponseWriter, r *http.Request) {
 		}
 		remoteEntry = &malRemoteCacheEntry{at: time.Now(), complete: complete, state: stored}
 		malRemoteCache.Store(userID, remoteEntry)
+		pruneMALRemoteCache()
 	}()
 	wg.Wait()
 	if progressErr != nil {
@@ -2373,9 +2375,23 @@ func (h *Handlers) ExportAniList(w http.ResponseWriter, r *http.Request) {
 // on every export chunk otherwise.
 var anilistViewerIDCache sync.Map // accessToken -> viewerIDCacheEntry
 
+const anilistViewerIDMaxEntries = 2048
+
 type viewerIDCacheEntry struct {
 	id int
 	at time.Time
+}
+
+func pruneAnilistViewerIDCache() {
+	now := time.Now()
+	anilistViewerIDCache.Range(func(k, v any) bool {
+		entry, ok := v.(viewerIDCacheEntry)
+		if !ok || now.Sub(entry.at) >= viewerIDCacheTTL {
+			anilistViewerIDCache.Delete(k)
+		}
+		return true
+	})
+	trimSyncMapCount(&anilistViewerIDCache, anilistViewerIDMaxEntries)
 }
 
 func (h *Handlers) fetchAniListViewerID(ctx context.Context, accessToken string, call anilistCall) (int, error) {
@@ -2760,6 +2776,40 @@ func (e *malRemoteCacheEntry) update(malID int, st malListState) {
 }
 
 var malRemoteCache sync.Map // userID -> *malRemoteCacheEntry
+
+const malRemoteCacheMaxEntries = 64
+
+// pruneMALRemoteCache drops expired per-user list snapshots and caps the
+// cache by oldest snapshot. Each value is a full MAL list map, so this is the
+// most expensive unbounded cache to leave around.
+func pruneMALRemoteCache() {
+	now := time.Now()
+	type aged struct {
+		key any
+		at  time.Time
+	}
+	entries := make([]aged, 0, 64)
+	malRemoteCache.Range(func(k, v any) bool {
+		e, ok := v.(*malRemoteCacheEntry)
+		if !ok {
+			malRemoteCache.Delete(k)
+			return true
+		}
+		if now.Sub(e.at) >= malRemoteCacheTTL {
+			malRemoteCache.Delete(k)
+			return true
+		}
+		entries = append(entries, aged{key: k, at: e.at})
+		return true
+	})
+	if len(entries) <= malRemoteCacheMaxEntries {
+		return
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].at.Before(entries[j].at) })
+	for _, a := range entries[:len(entries)-malRemoteCacheMaxEntries] {
+		malRemoteCache.Delete(a.key)
+	}
+}
 
 // anilistHTTPError is a non-200 GraphQL response. It carries the status code
 // and the server's Retry-After so rate-limited callers can wait out the

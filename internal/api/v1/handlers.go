@@ -17,7 +17,6 @@ import (
 	"golang.org/x/net/http2"
 
 	"github.com/Aniraku/Aniraku-Backend/internal/config"
-	"github.com/Aniraku/Aniraku-Backend/internal/metadata/mal"
 	"github.com/Aniraku/Aniraku-Backend/internal/netguard"
 	"github.com/Aniraku/Aniraku-Backend/internal/streaming"
 )
@@ -31,7 +30,6 @@ var (
 type Handlers struct {
 	cfg            *config.Config
 	log            zerolog.Logger
-	mal            *mal.Client
 	stream         *streaming.Manager
 	h2Client       *http.Client
 	h1Client       *http.Client
@@ -97,6 +95,9 @@ func NewHandlers(cfg *config.Config, log zerolog.Logger) *Handlers {
 	}
 
 	h2Transport := &http2.Transport{
+		// Idle connections otherwise never close (x/net/http2 default 0), so
+		// rotating CDN hosts accumulate open sockets/FDs for the process lifetime.
+		IdleConnTimeout: 90 * time.Second,
 		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
 			conn, err := baseDialer.DialContext(ctx, network, addr)
 			if err != nil {
@@ -160,7 +161,6 @@ func NewHandlers(cfg *config.Config, log zerolog.Logger) *Handlers {
 	h := &Handlers{
 		cfg:         cfg,
 		log:         log,
-		mal:         mal.NewClient(log),
 		stream:      streaming.NewManager(log),
 		h2Client:    &http.Client{Timeout: 30 * time.Second, Transport: h2Transport, CheckRedirect: netguard.NoRedirects},
 		h1Client:    &http.Client{Timeout: 30 * time.Second, Transport: h1Transport, CheckRedirect: netguard.NoRedirects},
@@ -232,25 +232,16 @@ func NewHandlers(cfg *config.Config, log zerolog.Logger) *Handlers {
 		ticker := time.NewTicker(5 * time.Minute)
 		defer ticker.Stop()
 		for range ticker.C {
-			h.keyCache.Range(func(k, v any) bool {
-				entry, ok := v.(keyCacheEntry)
-				if ok && time.Since(entry.fetchedAt) > 10*time.Minute {
-					h.keyCache.Delete(k)
-				}
-				return true
-			})
-			// Clean up browse cache
-			h.browseCache.Range(func(k, v any) bool {
-				entry, ok := v.(browseCacheEntry)
-				if ok && time.Since(entry.fetchedAt) > h.browseCacheTTL {
-					h.browseCache.Delete(k)
-				}
-				return true
-			})
-			// Evict the AniList GraphQL-proxy cache (was never evicted; it
-			// grew with every unique query for the process lifetime).
+			h.pruneHandlerCaches()
+			// Evict the AniList GraphQL-proxy cache (fresh TTL is 5m; stale
+			// fallback entries are kept at most 1h under a byte budget).
 			h.anilistClient.evictStale()
 			h.anilistClient.evictOldest()
+			pruneMALRemoteCache()
+			pruneAnilistViewerIDCache()
+			pruneTrackCache()
+			pruneLogoCache()
+			pruneProxyTransportMemo()
 		}
 	}()
 
@@ -261,6 +252,46 @@ func NewHandlers(cfg *config.Config, log zerolog.Logger) *Handlers {
 	}
 
 	return h
+}
+
+const (
+	keyCacheMaxEntries    = 512
+	browseCacheMaxEntries = 512
+)
+
+func (h *Handlers) pruneHandlerCaches() {
+	now := time.Now()
+	h.keyCache.Range(func(k, v any) bool {
+		entry, ok := v.(keyCacheEntry)
+		if ok && now.Sub(entry.fetchedAt) > 10*time.Minute {
+			h.keyCache.Delete(k)
+		}
+		return true
+	})
+	h.browseCache.Range(func(k, v any) bool {
+		entry, ok := v.(browseCacheEntry)
+		if ok && now.Sub(entry.fetchedAt) > h.browseCacheTTL {
+			h.browseCache.Delete(k)
+		}
+		return true
+	})
+	trimSyncMapCount(&h.keyCache, keyCacheMaxEntries)
+	trimSyncMapCount(&h.browseCache, browseCacheMaxEntries)
+}
+
+// trimSyncMapCount caps a sync.Map at max entries by deleting arbitrary keys.
+// Only used for TTL caches where every entry is short-lived and eviction is a
+// harmless cache miss.
+func trimSyncMapCount(m *sync.Map, max int) {
+	count := 0
+	m.Range(func(_, _ any) bool { count++; return true })
+	for count > max {
+		m.Range(func(k, _ any) bool {
+			m.Delete(k)
+			count--
+			return count > max
+		})
+	}
 }
 
 func (h *Handlers) respondJSON(w http.ResponseWriter, status int, data any) {

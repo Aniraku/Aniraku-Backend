@@ -35,6 +35,38 @@ func TestEvictResponseCacheIfNeeded(t *testing.T) {
 	clearTestCaches(t)
 }
 
+// The byte budget drops earliest-expiring entries even when the entry count
+// is under maxResponseCacheEntries.
+func TestEvictResponseCacheByteBudget(t *testing.T) {
+	clearTestCaches(t)
+	now := time.Now()
+	responseCache.Store("huge-old", cacheEntry{value: "v", expiresAt: now.Add(time.Hour), size: maxResponseCacheBytes + 1})
+	responseCache.Store("small-new", cacheEntry{value: "v", expiresAt: now.Add(2 * time.Hour), size: 1})
+	evictResponseCacheIfNeeded()
+
+	if _, ok := responseCache.Load("huge-old"); ok {
+		t.Fatal("entry exceeding byte budget survived")
+	}
+	if _, ok := responseCache.Load("small-new"); !ok {
+		t.Fatal("small fresh entry was evicted")
+	}
+	clearTestCaches(t)
+}
+
+func TestEstimateCacheBytes(t *testing.T) {
+	small := estimateCacheBytes("hello", 12)
+	big := estimateCacheBytes(map[string]any{
+		"name":     "a longer title string for the test",
+		"episodes": []any{"one", "two", "three", "four", "five"},
+	}, 12)
+	if small < 5 || big <= small {
+		t.Fatalf("estimateCacheBytes small=%d big=%d, want big > small >= 5", small, big)
+	}
+	if got := estimateCacheBytes(nil, 12); got != 0 {
+		t.Fatalf("estimateCacheBytes(nil) = %d, want 0", got)
+	}
+}
+
 func TestEvictEpisodeCacheIfNeeded(t *testing.T) {
 	clearTestCaches(t)
 	episodeCache.Store("fresh", &episodeCacheEntry{

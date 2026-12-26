@@ -45,6 +45,28 @@ var (
 
 var errTrackNotFound = errors.New("anime not found in track source")
 
+const trackCacheMaxEntries = 4096
+
+func pruneTrackCache() {
+	now := time.Now()
+	trackCache.Range(func(k, v any) bool {
+		entry, ok := v.(trackCacheEntry)
+		if !ok {
+			trackCache.Delete(k)
+			return true
+		}
+		ttl := trackCacheTTL
+		if entry.miss {
+			ttl = trackNegativeTTL
+		}
+		if now.Sub(entry.at) >= ttl {
+			trackCache.Delete(k)
+		}
+		return true
+	})
+	trimSyncMapCount(&trackCache, trackCacheMaxEntries)
+}
+
 // trackCounts is both the internal value and the response body: {"sub": n, "dub": n}.
 type trackCounts struct {
 	Sub int `json:"sub"`

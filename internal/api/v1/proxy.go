@@ -1783,6 +1783,20 @@ type proxyTransportEntry struct {
 // clean response there. Entries expire after proxyMemoTTL or on a 403/429.
 var proxyTransportMemo sync.Map
 
+const proxyMemoMaxEntries = 1024
+
+func pruneProxyTransportMemo() {
+	now := time.Now()
+	proxyTransportMemo.Range(func(k, v any) bool {
+		entry, ok := v.(proxyTransportEntry)
+		if !ok || now.Sub(entry.at) >= proxyMemoTTL {
+			proxyTransportMemo.Delete(k)
+		}
+		return true
+	})
+	trimSyncMapCount(&proxyTransportMemo, proxyMemoMaxEntries)
+}
+
 // applyProxyQueryHeaders applies the ?headers= JSON to a proxy upstream
 // request exactly as the media proxy does: filter dangerous headers, add
 // the referer/UA defaults for known CDN classes, and disable compression
