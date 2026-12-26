@@ -26,8 +26,7 @@ var tokenBasedProviders = map[string]bool{
 }
 
 const (
-	serverListStabilityTTL  = 90 * time.Second
-	incompleteServerListTTL = 5 * time.Second
+	serverListStabilityTTL = 90 * time.Second
 	// providerLastGoodTTL raised to match the critical tier (2026-11-05):
 	// every provider's last-good list must survive provider-side outages
 	// and rate-limit windows (animex 15m cooldown, novuscloud/nin/aniwaves
@@ -271,14 +270,12 @@ func (c *serverStabilityCache) storeList(key serverRequestKey, servers []core.Se
 	if len(c.lists) >= maxServerListSnapshots {
 		removeOldestServerSnapshot(c.lists)
 	}
-	ttl := serverListStabilityTTL
-	if !key.hentai && (!hasProvider(servers, "kaa") || !hasProvider(servers, "zenbu")) {
-		// Retry incomplete cold rounds quickly. Once both critical providers
-		// have returned successfully, their last-good entries keep later
-		// transient misses from making the snapshot incomplete again.
-		ttl = incompleteServerListTTL
-	}
-	c.lists[key] = serverSnapshot{servers: cloneServers(servers), storedAt: now, expires: now.Add(ttl)}
+	// Every non-empty list lives the full stability TTL. The old
+	// incomplete-list 5s retry keyed on providers that are no longer in the
+	// fan-out lineup (zenbu), so it expired warm lists every 5s and re-ran a
+	// ~3s provider fan-out on the next viewer request. Provider-level
+	// last-good snapshots already cover transient collector misses.
+	c.lists[key] = serverSnapshot{servers: cloneServers(servers), storedAt: now, expires: now.Add(serverListStabilityTTL)}
 	return cloneServers(servers)
 }
 

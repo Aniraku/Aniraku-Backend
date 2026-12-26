@@ -76,22 +76,24 @@ func TestServerStabilityListKeepsMissingProviderInStableOrder(t *testing.T) {
 	}
 }
 
-func TestServerStabilityRetriesIncompleteCriticalSnapshotSoon(t *testing.T) {
+// Regression: the incomplete-list TTL still required removed provider
+// "zenbu", so every non-empty /servers list expired after 5s and re-ran a
+// full ~3s provider fan-out for the next viewer. Lists without kaa/zenbu
+// must stay warm for the full stability TTL.
+func TestServerStabilityListStaysCachedWithoutRemovedProviders(t *testing.T) {
 	cache := newServerStabilityCache()
-	key := serverRequestKey{animeID: 21, episode: 1, lang: "sub"}
+	key := serverRequestKey{animeID: 212888, episode: 11, lang: "sub"}
 	now := time.Now()
-	cache.storeList(key, []core.Server{stabilityTestServer("kaa", "Nico")}, now)
-
-	if _, ok := cache.loadList(key, now.Add(incompleteServerListTTL+time.Millisecond)); ok {
-		t.Fatal("snapshot missing Zenbu stayed cached instead of allowing a quick retry")
-	}
-
 	cache.storeList(key, []core.Server{
-		stabilityTestServer("kaa", "Nico"),
-		stabilityTestServer("zenbu", "Yuzu"),
+		stabilityTestServer("miruro", "Anmitsu"),
+		stabilityTestServer("flixcloud", "Yokan"),
 	}, now)
-	if _, ok := cache.loadList(key, now.Add(incompleteServerListTTL+time.Millisecond)); !ok {
-		t.Fatal("complete critical snapshot expired at the incomplete-list TTL")
+
+	if _, ok := cache.loadList(key, now.Add(serverListStabilityTTL-time.Second)); !ok {
+		t.Fatal("non-empty snapshot expired before the stability TTL")
+	}
+	if _, ok := cache.loadList(key, now.Add(serverListStabilityTTL+time.Millisecond)); ok {
+		t.Fatal("snapshot outlived the stability TTL")
 	}
 }
 

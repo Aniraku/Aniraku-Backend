@@ -681,7 +681,7 @@ func (m *Manager) FindAllServers(ctx context.Context, animeID int, episode int, 
 	refresh := IsRefresh(ctx)
 	if !refresh {
 		if cached, ok := stability.loadList(cacheKey, time.Now()); ok {
-			m.log.Info().
+			m.log.Debug().
 				Str("anilistId", anilistID).Int("episode", episode).Str("lang", lang).
 				Int("servers", len(cached)).
 				Msg("servers: stability snapshot hit")
