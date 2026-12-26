@@ -26,7 +26,7 @@ func parsePageParam(r *http.Request, defaultVal int) int {
 	return v
 }
 
-// ponytail: caps perPage at 20 (Kitsu max)
+// ponytail: caps perPage at 20 to bound page payloads
 func parsePerPageParam(r *http.Request, defaultVal int) int {
 	v := defaultVal
 	if pp := r.URL.Query().Get("perPage"); pp != "" {
@@ -144,7 +144,7 @@ func (h *Handlers) GetAnime(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Use AniList GraphQL proxy (avoids Jikan 504s)
+	// AniList GraphQL via the mirror/client (no third-party metadata gateways)
 	query := `query ($id: Int) { Media(id: $id, type: ANIME) { id title { romaji english native userPreferred } coverImage { extraLarge large medium color } bannerImage format status episodes duration genres averageScore popularity description season seasonYear nextAiringEpisode { episode airingAt } isAdult } }`
 	raw, err := h.anilistClient.do(r.Context(), query, map[string]any{"id": id})
 	if err != nil {
@@ -389,8 +389,8 @@ func (h *Handlers) GetEpisodes(w http.ResponseWriter, r *http.Request) {
 			inferCancel()
 		}
 		// Last-resort exact count from Anisearch (via AniZip anisearch_id):
-		// covers hentai missing from AniList, AniZip episodes, AniBridge and
-		// Fribb alike. No Jikan involved.
+		// covers titles missing from AniList, AniZip episodes, AniBridge and
+		// Fribb alike.
 		if episodeCount == 0 {
 			asiCtx, asiCancel := context.WithTimeout(ctx, 15*time.Second)
 			anisearchEps = tmdb.FetchAnisearchEpisodes(asiCtx, h.httpClient, anilistID)

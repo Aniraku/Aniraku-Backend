@@ -14,7 +14,7 @@ Chi router ── RealIP → CleanPath → RequestID → Recover → Logging →
    ├── proxy.go         uTLS media proxy · HLS rewrite · downloads
    ├── anilist_client.go token bucket · circuit breaker · stale cache · dedup
    ├── account.go       progress · favorites · settings · notifications · sync I/O
-   └── streaming/       Anikoto → AnimeX → Zoko → FlixCloud → kaa → AnimeGG → AniWaves → MegaVid → Zenbu → AnV → Anixo → AniPM
+   └── streaming/       Miruro → AniPM → kaa → FlixCloud → Zoko → AnimeX → AnV → AniXo → NovusCloud → MegaVid → Anikoto
 ```
 
 ## Code layout (`internal/api/v1`)
@@ -22,7 +22,7 @@ Chi router ── RealIP → CleanPath → RequestID → Recover → Logging →
 | File | Responsibility |
 |:--|:--|
 | `handlers.go` | Package core: `Handlers` struct, construction & background janitors, JSON responders, health/version |
-| `catalog.go` | `GetAnime`, `GetEpisodes`, similar/relations, browse/search/trending/seasonal/genres/schedule, AniList browse helpers |
+| `catalog.go` | `GetAnime`, `GetEpisodes`, relations, browse/search/trending/seasonal/genres/schedule, AniList browse helpers |
 | `proxy.go` | `Stream`, `GetServers`, `Proxy`, `Download`, HLS playlist rewriting, proxy header policy, allowlist glue |
 | `anilist_client.go` | AniList resilience layer: token bucket, circuit breaker, request cache + eviction, dedup, `AniListProxy` |
 | `account.go` | Progress, watch history, favorites, profile, settings, notifications, client logs, ratings |

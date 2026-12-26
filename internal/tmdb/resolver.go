@@ -578,7 +578,7 @@ type AniZipImage struct {
 // FetchAniZipCover returns the best show-level cover from AniZip images
 // (Poster > Fanart > Banner > any https). Used as manual thumbnail fallback
 // when AniList is down and per-episode AniZip/TMDB images are missing.
-// Returns "" when unavailable. No Jikan involved.
+// Returns "" when unavailable.
 func FetchAniZipCover(ctx context.Context, client *http.Client, anilistID int) string {
 	if anilistID <= 0 {
 		return ""
@@ -1449,7 +1449,7 @@ func ResolveEpisodesWithTitles(ctx context.Context, client *http.Client, token s
 	// carries nested identity ranges (anilist:{id} -> mal:{id} -> ranges)
 	// for newly-verified shows, but no TMDB id. Verified Fribb is tried
 	// first below; if that yields nothing, chain the nested ranges with a
-	// TMDB title search for the show id, no MAL/Jikan lookup involved.
+	// TMDB title search for the show id.
 	titleFallback := func() {
 		if len(mappings) > 0 {
 			return
@@ -2018,7 +2018,7 @@ func looksLikeRanges(m map[string]string) bool {
 }
 
 // resolveTmdbIDByTitle finds a TMDB id from a human title using
-// TMDB's own search API (always reachable; replaces the MAL/Jikan bridge).
+// TMDB's own search API.
 // kind is "tv" or "movie" (movie results carry the name in "title", tv
 // results in "name").
 // Exact name match wins; a lone result is accepted; otherwise the first

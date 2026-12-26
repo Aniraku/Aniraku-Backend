@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// --- Anisearch episode-title fallback (last resort, no Jikan) ---
+// --- Anisearch episode-title fallback (last resort) ---
 //
 // AniZip mappings still carry an anisearch_id even when the episode map is
 // empty (e.g. anilist:368 -> anisearch:3035) and TMDB has no usable entry.

@@ -1,6 +1,6 @@
 # Privacy Policy
 
-**Last updated: August 2026**
+**Last updated: December 2026**
 
 Aniraku ("we", "our") operates the backend API service for the Aniraku anime streaming platform at [aniraku.vercel.app](https://aniraku.vercel.app). This Privacy Policy describes how the service handles your information.
 
@@ -9,7 +9,7 @@ Aniraku ("we", "our") operates the backend API service for the Aniraku anime str
 The backend is a thin proxy and API layer. It:
 
 - Proxies video-stream requests from the Aniraku app to upstream anime hosts, so the hosts don't see your IP address: our server connects on your behalf.
-- Fetches anime metadata from AniList and search fallbacks from Jikan (MyAnimeList).
+- Fetches anime metadata and discovery data from AniList, with episode metadata and artwork from AniZip, TMDB, and Anisearch.
 - Reads and writes your user data (profile, watch history, bookmarks, favorites, comments, likes, settings) in Supabase: strictly scoped to your account via your signed JWT. Row-level security prevents any request from reading or modifying another account's data. The backend holds no service-level credentials for user data; every write is performed as you.
 
 ## Information We Collect
@@ -33,11 +33,12 @@ The backend is a thin proxy and API layer. It:
 ## Third-Party Services
 
 - **Supabase**: authentication and database (AWS).
-- **AniList**: anime metadata; search queries are forwarded to them.
-- **Jikan / MyAnimeList**: search fallback.
-- **Miruro**: video streaming sources, accessed through our proxy.
+- **AniList**: anime metadata, search, and discovery.
+- **AniZip, TMDB, Anisearch**: episode titles, counts, and artwork fallbacks.
+- **MyAnimeList**: only when you explicitly connect your MyAnimeList account for list import, export, or sync.
+- **Streaming providers**: video sources, accessed through our proxy.
 - **Vercel**: frontend hosting.
-- **Render**: hosting for this backend service.
+- **Cloudflare and our VPS host**: edge/CDN and hosting for this backend service.
 
 ## Data Retention
 

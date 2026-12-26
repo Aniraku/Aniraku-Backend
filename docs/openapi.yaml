@@ -104,25 +104,6 @@ paths:
                       $ref: "#/components/schemas/Episode"
         "400": { $ref: "#/components/responses/BadRequest" }
 
-  /api/v1/anime/{id}/similar:
-    get:
-      tags: [catalog]
-      summary: Similar anime (AniList genre match, Jikan fallback)
-      security: []
-      parameters:
-        - $ref: "#/components/parameters/anilistId"
-        - $ref: "#/components/parameters/page"
-        - $ref: "#/components/parameters/perPage"
-      responses:
-        "200":
-          description: Paged media list
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/MediaPage"
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "502": { $ref: "#/components/responses/Upstream" }
-
   /api/v1/anime/{id}/relations:
     get:
       tags: [catalog]
@@ -144,7 +125,7 @@ paths:
       tags: [playback]
       summary: Resolve playback sources for an episode
       description: |
-        Provider fallback chain (Anikoto → AnimeX → Zoko → FlixCloud → kaa → AnimeGG → AniWaves → MegaVid → Zenbu → AnV → Anixo → AniPM)
+        Provider priority (Miruro → AniPM → kaa → FlixCloud → Zoko → AnimeX → AnV → AniXo → NovusCloud → MegaVid → Anikoto)
         or a specific provider when `provider` is set. HLS sources are
         rewritten to point at `/api/v1/proxy`; subtitle tracks are wrapped
         the same way (url= + headers=, or an opaque `k=` link when

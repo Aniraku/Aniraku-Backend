@@ -37,6 +37,9 @@ func newTokenBucket(capacity, refillPerSec float64) *tokenBucket {
 // wait blocks until a token is available or the context is cancelled,
 // smoothing bursts into the configured sustained rate.
 func (tb *tokenBucket) wait(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	for {
 		tb.mu.Lock()
 		now := time.Now()
