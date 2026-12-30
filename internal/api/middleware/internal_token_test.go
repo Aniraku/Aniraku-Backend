@@ -67,6 +67,23 @@ func TestInternalTokenGate(t *testing.T) {
 	}
 }
 
+func TestInternalTokenGateRejectsSpoofedOrigins(t *testing.T) {
+	h := gateFor(t, "secret1", "1", "aniraku.anime.app,okhttp", "aniraku.tech")
+	for _, origin := range []string{
+		"https://aniraku.tech.evil.com",
+		"https://evil.com/?next=https://aniraku.tech",
+		"https://www.aniraku.tech@evil.com",
+	} {
+		req := newReq("Mozilla/5.0 Chrome/124")
+		req.Header.Set("Referer", origin)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("spoofed origin %q: got %d, want 403", origin, rec.Code)
+		}
+	}
+}
+
 // The Pages function sends the shared secret as `x-aniraku-internal` (see
 // functions/api/v1/[[path]].js forwarded()); the gate must accept that header
 // too, or enabling enforcement 403s every request the site proxies.

@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -24,8 +25,8 @@ import (
 //   - ANIRAKU_INTERNAL_ENFORCE    "1"/"true" to activate (default off)
 //   - ANIRAKU_TRUSTED_UA_PREFIXES comma-separated UA prefixes exempt from
 //     the gate (the native app's own client)
-//   - ANIRAKU_TRUSTED_ORIGINS     comma-separated Origin/Referer substrings
-//     exempt from the gate (browser traffic from the site's own pages)
+//   - ANIRAKU_TRUSTED_ORIGINS     comma-separated hostnames exempt from the
+//     gate (Origin/Referer host match; a host also trusts its subdomains)
 //   - Health endpoints stay open for uptime monitors.
 type internalTokenGate struct {
 	once       sync.Once
@@ -79,13 +80,30 @@ func (g *internalTokenGate) trustedUA(ua string) bool {
 	return false
 }
 
+// originHost returns the lowercased hostname of an Origin/Referer value.
+func originHost(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
+}
+
 // trustedOrigin reports whether the Origin/Referer belongs to a trusted
-// site page (browser traffic arriving from the Aniraku frontend).
+// site page (browser traffic arriving from the Aniraku frontend). Matches
+// on the parsed hostname, not a substring, so a spoofed value like
+// https://aniraku.tech.evil.com or a query string containing the host cannot
+// pass.
 func (g *internalTokenGate) trustedOrigin(r *http.Request) bool {
 	for _, h := range []string{"Origin", "Referer"} {
-		v := strings.ToLower(r.Header.Get(h))
+		host := originHost(r.Header.Get(h))
+		if host == "" {
+			continue
+		}
 		for _, o := range g.origins {
-			if o != "" && strings.Contains(v, o) {
+			o = strings.TrimPrefix(strings.TrimPrefix(o, "https://"), "http://")
+			o = strings.TrimSuffix(o, "/")
+			if o != "" && (host == o || strings.HasSuffix(host, "."+o)) {
 				return true
 			}
 		}

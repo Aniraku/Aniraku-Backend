@@ -369,6 +369,8 @@ func (c *anilistClient) do(ctx context.Context, query string, variables map[stri
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json")
+		// Distinct identity for the mirror's origin/UA gate and for logs.
+		req.Header.Set("User-Agent", "Aniraku-Backend/1.0")
 
 		resp, err := c.client.Do(req)
 		if err != nil {
