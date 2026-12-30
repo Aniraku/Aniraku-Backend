@@ -214,3 +214,29 @@ inside source comments.
   rotation to fetchN.subtites4you.com 403'd ("proxy target not allowed")
   until manually allowlisted; the static subtites4you.com entry stays as
   the baseline while learning handles the next rotation automatically.
+
+## Client gate (2026-12-30)
+
+- `api.aniraku.tech` runs `middleware.InternalToken` with
+  `ANIRAKU_INTERNAL_ENFORCE=1`; access needs the shared token, a trusted
+  Origin/Referer host (`aniraku.tech`, `test-aniraku.pages.dev`,
+  `aniraku.pages.dev` — parsed host match, subdomains included), or a trusted
+  UA prefix (`aniraku.anime.app/`, `okhttp/`, `dalvik/`, `exoplayer`,
+  `expo/`, `reactnative`, `dart/`, `aniraku-cron/`, `github-keepalive/`).
+  `/health` stays open. A bare browser UA gets 403.
+- `graphql.aniraku.tech` uses the nginx maps `$aniraku_origin_ok`,
+  `$aniraku_referer_ok`, `$aniraku_app_ua` in `00-aniraku-maps.conf` and
+  rejects `$aniraku_mirror_allowed=0` in the graphql location. Backend
+  mirror calls now send `User-Agent: Aniraku-Backend/1.0`.
+- Both gates return the same 403 body:
+  "you need permission from sho.islam0311@proton.me to access this API. It
+  won't gonna take long time" (98 bytes, text/plain, content-type reported
+  as `application/octet-stream` by nginx `return`).
+- The static web bundle cannot carry a secret, so browser-site access relies
+  on Origin/Referer (trivially spoofable by non-browser clients); this is
+  the strongest gate possible without a server-side proxy.
+- Mirror latency floor: Dhaka (`DAC`) edge -> Moldova origin RTT ~240-295ms;
+  CF POST is DYNAMIC (never cached) and no CF API credentials exist locally
+  to add Cache Rules/Workers. With origin keepalive tuned, site-style
+  GraphQL POST TTFB via CF measured 0.305-0.390s. Origin node ~1ms, nginx
+  loopback h2 ~9-13ms.
