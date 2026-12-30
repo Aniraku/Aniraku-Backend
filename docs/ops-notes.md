@@ -244,3 +244,28 @@ inside source comments.
   to add Cache Rules/Workers. With origin keepalive tuned, site-style
   GraphQL POST TTFB via CF measured 0.305-0.390s. Origin node ~1ms, nginx
   loopback h2 ~9-13ms.
+
+## Mirror SQLite cold-path optimization (2026-12-30)
+
+- `anilist-offline-db` engine (`api/index.js`, commit `1805687`) now ensures
+  seven expression indexes (`COALESCE(type,'ANIME')` + status/format/season
+  + popularity/score/date sort keys) plus `idx_anime_id_mal` at first use,
+  then runs one-time `ANALYZE` so the planner uses them instead of TEMP
+  B-TREEs. `scripts/db_utils.py` creates the same indexes for future
+  releases; the daily workflow runs `ANALYZE` after `VACUUM`.
+- Page/Media hydration projects only requested columns and assembles
+  genres/tags/studios/airing evidence from child tables in one batched
+  round trip; `raw_json` is only parsed when a selection needs it.
+- Genre/tag filters in COUNT(*) use `IN (subquery)` (26ms -> ~5ms); the
+  in-memory search index loads from the local sidecar with `node:http`
+  identity encoding (~50ms vs ~1.5s gzip via fetch) and is skipped entirely
+  when `CUSTOM_BASE` is set (used only as failure fallback).
+- `updatedAt` is coerced to Int (DB column is TEXT; raw_json was numeric).
+- Cold `anilist.db` query timings on the VPS (`/tmp/parity.db`, indexes
+  prebuilt): home_releasing 145-153ms first-query (schema warmup), then
+  ~0.6ms cached; home_schedule30 37ms cold / 0.8ms cached (was 2884ms);
+  web_search cold 1.08s (18MB index load), subsequent 0.8ms;
+  backend_browse_genre 68ms first (count), 0.5ms cached; detail/relations/
+  recommendations 5-15ms.
+- Pre-existing `scripts/test_api.mjs` failures (search "naruto" fixture,
+  pagination pageInfo) are unchanged from HEAD; fastpath test passes 3/3.
