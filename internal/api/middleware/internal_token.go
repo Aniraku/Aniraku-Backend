@@ -111,6 +111,9 @@ func (g *internalTokenGate) trustedOrigin(r *http.Request) bool {
 	return false
 }
 
+// forbiddenClientMsg is the 403 body shown to callers without valid access.
+const forbiddenClientMsg = "Access to the Aniraku API requires an active Aniraku Monthly sponsorship. Please contact the owner at sho.islam0311@proton.me to arrange access."
+
 // InternalToken is the per-request gate: when enforcement is enabled,
 // clients must carry the internal token or match a trusted exemption.
 // Health endpoints stay open for uptime monitors.
@@ -148,6 +151,6 @@ func InternalToken(next http.Handler) http.Handler {
 			return
 		}
 		w.Header().Set("Retry-After", "1")
-		http.Error(w, "unauthorized client", http.StatusForbidden)
+		http.Error(w, forbiddenClientMsg, http.StatusForbidden)
 	})
 }

@@ -3,6 +3,7 @@ package middleware
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -62,6 +63,9 @@ func TestInternalTokenGate(t *testing.T) {
 			h.ServeHTTP(rec, req)
 			if rec.Code != tc.want {
 				t.Fatalf("%s: got %d, want %d", tc.name, rec.Code, tc.want)
+			}
+			if tc.want == http.StatusForbidden && !strings.Contains(rec.Body.String(), "Aniraku Monthly sponsorship") {
+				t.Fatalf("%s: 403 body = %q", tc.name, rec.Body.String())
 			}
 		})
 	}

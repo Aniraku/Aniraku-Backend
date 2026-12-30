@@ -228,10 +228,14 @@ inside source comments.
   `$aniraku_referer_ok`, `$aniraku_app_ua` in `00-aniraku-maps.conf` and
   rejects `$aniraku_mirror_allowed=0` in the graphql location. Backend
   mirror calls now send `User-Agent: Aniraku-Backend/1.0`.
-- Both gates return the same 403 body:
-  "you need permission from sho.islam0311@proton.me to access this API. It
-  won't gonna take long time" (98 bytes, text/plain, content-type reported
-  as `application/octet-stream` by nginx `return`).
+- `api.aniraku.tech` 403 body (backend middleware and the nginx `$ua_locked`
+  returns in the API locations): "Access to the Aniraku API requires an
+  active Aniraku Monthly sponsorship. Please contact the owner at
+  sho.islam0311@proton.me to arrange access."
+- `graphql.aniraku.tech` keeps the older 403 body: "you need permission from
+  sho.islam0311@proton.me to access this API. It won't gonna take long time"
+  (98 bytes, content-type reported as `application/octet-stream` by nginx
+  `return`).
 - The static web bundle cannot carry a secret, so browser-site access relies
   on Origin/Referer (trivially spoofable by non-browser clients); this is
   the strongest gate possible without a server-side proxy.
