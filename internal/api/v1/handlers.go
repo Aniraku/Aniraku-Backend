@@ -52,7 +52,11 @@ type Handlers struct {
 	// operator-configured egress (ANIRAKU_SEGMENT_PROXY) when set; nil =
 	// direct VPS egress (segment CDNs currently refuse it, see proxy.go).
 	segmentProxyClient *http.Client
-	keyCache           sync.Map
+	// flixPool is the public free-proxy egress pool for FlixCloud
+	// segment/subtitle CDNs (ANIRAKU_SEGMENT_FREE_POOL=1); tried before
+	// segmentProxyClient, which in turn is tried before direct egress.
+	flixPool *flixFreePool
+	keyCache sync.Map
 	// Browse/trending cache with TTL
 	browseCache    sync.Map
 	browseCacheTTL time.Duration
@@ -217,6 +221,9 @@ func NewHandlers(cfg *config.Config, log zerolog.Logger) *Handlers {
 	h.segmentProxyClient = buildSegmentRelayClient(os.Getenv("ANIRAKU_SEGMENT_RELAY_URL"), os.Getenv("ANIRAKU_SEGMENT_RELAY_KEY"), h.log)
 	if h.segmentProxyClient == nil {
 		h.segmentProxyClient = buildSegmentProxyClient(os.Getenv("ANIRAKU_SEGMENT_PROXY"), h.log)
+		if flixFreePoolEnabled(os.Getenv("ANIRAKU_SEGMENT_FREE_POOL")) {
+			h.flixPool = newFlixFreePool(h.log)
+		}
 	}
 	h.anilistCircuit = newCircuitBreaker()
 

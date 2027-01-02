@@ -1740,6 +1740,18 @@ func (h *Handlers) doRequest(req *http.Request, https bool) (*http.Response, err
 	// while serving residential IPs. When ANIRAKU_SEGMENT_PROXY is set,
 	// segment fetches ride that egress (residential proxy or tunnel);
 	// on any failure fall through to the normal direct chain.
+	if isFlixEgressURL(req) {
+		// Public free-proxy pool first (ANIRAKU_SEGMENT_FREE_POOL=1): it
+		// holds only proxies that just served a real FlixCloud object, and
+		// rotates round-robin so parallel segment fetches add up. On pool
+		// failure the configured segment proxy is still tried below.
+		if h.flixPool != nil {
+			h.flixPool.noteURL(req.URL)
+			if resp, err := h.flixPool.Do(req); err == nil {
+				return resp, nil
+			}
+		}
+	}
 	if h.segmentProxyClient != nil && isFlixEgressURL(req) {
 		// Fresh CONNECT per attempt: pooled residential exits can be
 		// individually blocked/rate-limited, so a 403/404/5xx or dial
@@ -2113,7 +2125,7 @@ func (h *Handlers) rewriteHLSPlaylist(content, baseURL, headersJSON, proxyBase, 
 		// ANIRAKU_SEGMENT_PROXY set and a browser client, segments are
 		// sealed and fetched server-side through that egress (correct
 		// Referer + working IP), which serves every client.
-		if h.segmentProxyClient != nil && !segDirect {
+		if (h.segmentProxyClient != nil || h.flixPool != nil) && !segDirect {
 			return false
 		}
 		if strings.HasSuffix(host, "lostdreamland.cc") || strings.HasSuffix(host, "shadowcdn.top") {

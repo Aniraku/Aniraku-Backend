@@ -269,3 +269,31 @@ inside source comments.
   recommendations 5-15ms.
 - Pre-existing `scripts/test_api.mjs` failures (search "naruto" fixture,
   pagination pageInfo) are unchanged from HEAD; fastpath test passes 3/3.
+
+## FlixCloud subtitle/segment egress: free-proxy pool (2027-01-02)
+
+- Cause of the subtitle 404s (and the same for video segments): the FlixCloud
+  CDN family (`lostdreamland.cc`, `vault-*.shadowcdn.top`, ...) refuses
+  datacenter egress. The VPS IP, the configured `ANIRAKU_SEGMENT_PROXY` exit
+  (Hurricane Electric / Oracle ranges) and even a different colo of the same
+  bringyour exit all answer `404 {"error":"Item not found"}`; residential IPs
+  get the real `.srt`/`.ass` (200, 20-26 KB) and segments (200/206, ~3.3 MB)
+  only when the `Referer: https://flixcloud.cc/` header is present. No code
+  path or header was at fault.
+- `ANIRAKU_SEGMENT_FREE_POOL=1` enables `internal/api/v1/proxy_flixpool.go`:
+  every 15 min it pulls 10 pages of the Geonode public proxy list, drops
+  hosting-ASN candidates (`geonodeHostingWords`), probes the rest against a
+  live FlixCloud subtitle (1 KB range) and then a live segment (256 KB range,
+  >=80 KB/s), and keeps up to 24 healthy proxies sorted by measured speed.
+  `doRequest` rotates round-robin across them (so parallel HLS segment
+  fetches add up), fails over up to 4 candidates per request with a 6s
+  header-phase timer (the body streams unbounded after headers), then falls
+  back to `ANIRAKU_SEGMENT_PROXY` and finally direct egress.
+- Probe targets self-update from live traffic (`noteURL`), so a retired
+  FlixCloud object cannot poison health checks; the stage-1 probe also retries
+  with the built-in default subtitle URL when the live one matches nothing.
+- Measured 2027-01-02 from the VPS: 1,000 Geonode rows -> 457 non-hosting
+  candidates -> 56 answered a 1 KB subtitle range -> 28 moved >=100 KB of a
+  real segment in 20s; top speed 280-350 KB/s for 1 MB. Free residential
+  proxies are unstable by nature: the pool refreshes every 15 min and fails
+  over between proxies, so expect some slow segments and occasional misses.
