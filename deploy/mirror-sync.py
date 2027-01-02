@@ -1,27 +1,29 @@
 #!/usr/bin/env python3
-"""Hourly freshness for the local AniList shard base.
+"""Hourly freshness for the local AniList mirror data (SQLite primary path).
 
 Checks anilist-offline-db's latest GitHub release. On a new tag:
-  1. fetch shard_manifest.json + docs from jsDelivr@main
+  1. fetch shard_manifest.json + docs from raw.githubusercontent@main
   2. the manifest MUST carry the same releaseTag (coherent revision set)
-  3. download every shard_*.json.gz release asset into a staging dir
-  4. verify EVERY sha256 against the manifest
+  3. download anilist.db.gz release asset into a staging dir
+  4. verify the asset digest (when GitHub provides it), gunzip, PRAGMA
+     quick_check and match the anime row count against metadata.totalAnime
   5. atomically swap the ~/mirror-data symlink to the verified release
 Any failure anywhere leaves the currently-served release untouched.
 
-First run uses an adopt path: if the existing ~/mirror-data directory
-already holds the newest release (verified in place), it is renamed into
-position and only the symlink is created - no re-download.
+TURSO_REQUIRED=1 on the mirror workers means GraphQL serves from SQLite
+only, so shard_*.json.gz assets are no longer downloaded here.
 
-The mirror engine and its API mechanism are untouched: it keeps reading
-${DATA_BASE_URL}/shards/... ; nginx follows the symlink per request.
+First run uses an adopt path: if the existing ~/mirror-data directory
+already holds the newest release (manifest tag + healthy anilist.db), it
+is renamed into position and only the symlink is created - no re-download.
 """
-import concurrent.futures
 import fcntl
+import gzip
 import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -29,7 +31,7 @@ import urllib.request
 
 BASE = os.path.expanduser("~/mirror-sync")
 LIVE = os.path.expanduser("~/mirror-data")
-JS = "https://cdn.jsdelivr.net/gh/Shoislam0311/anilist-offline-db@main/docs/api"
+JS = "https://raw.githubusercontent.com/Shoislam0311/anilist-offline-db/main/docs/api"
 RELEASES = "https://api.github.com/repos/Shoislam0311/anilist-offline-db/releases/latest"
 UA = {"User-Agent": "aniraku-mirror-sync/1.0 (henix user timer)"}
 KEEP = 2  # keep the newest release dir + one previous for instant rollback
@@ -43,7 +45,11 @@ def get(url, timeout=120):
 
 def latest_release():
     r = json.loads(get(RELEASES))
-    return r["tag_name"], {a["name"]: a["browser_download_url"] for a in r["assets"]}
+    assets = {
+        a["name"]: {"url": a["browser_download_url"], "digest": a.get("digest") or ""}
+        for a in r["assets"]
+    }
+    return r["tag_name"], assets
 
 
 def synced_tag():
@@ -60,21 +66,28 @@ def manifest_tag(path):
         return None
 
 
-def verify_shards(root, manifest):
-    bad = []
-    for s in manifest["shards"]:
-        p = os.path.join(root, "shards", s["file"])
-        h = hashlib.sha256()
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def db_ok(path, expect_rows=None):
+    try:
+        c = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         try:
-            with open(p, "rb") as fh:
-                for chunk in iter(lambda: fh.read(1 << 20), b""):
-                    h.update(chunk)
-        except OSError:
-            bad.append(s["file"])
-            continue
-        if h.hexdigest() != s["sha256"]:
-            bad.append(s["file"])
-    return bad
+            if c.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                return False
+            if expect_rows is not None:
+                if c.execute("SELECT COUNT(*) FROM anime").fetchone()[0] != expect_rows:
+                    return False
+        finally:
+            c.close()
+        return True
+    except Exception:
+        return False
 
 
 def promote(rel_dir):
@@ -101,7 +114,7 @@ def sync_new(tag, assets):
     stage = os.path.join(BASE, f"stage-{tag}")
     if os.path.lexists(stage):
         shutil.rmtree(stage)
-    os.makedirs(os.path.join(stage, "shards"))
+    os.makedirs(stage)
 
     manifest_bytes = get(f"{JS}/shard_manifest.json")
     manifest = json.loads(manifest_bytes)
@@ -112,51 +125,62 @@ def sync_new(tag, assets):
     open(os.path.join(stage, "shard_manifest.json"), "wb").write(manifest_bytes)
     for name in ("metadata.json", "schedule_index.json", "search_index.json"):
         open(os.path.join(stage, name), "wb").write(get(f"{JS}/{name}", timeout=180))
-
-    shard_assets = {k: v for k, v in assets.items()
-                    if k.startswith("shard_") and k.endswith(".json.gz")}
-    if len(shard_assets) != len(manifest["shards"]):
-        print(f"release has {len(shard_assets)} shard assets, manifest lists "
-              f"{len(manifest['shards'])}; prior set untouched")
+    try:
+        expect_rows = int(json.load(open(os.path.join(stage, "metadata.json")))["totalAnime"])
+    except Exception as ex:
+        print(f"metadata.json unusable ({ex}); prior set untouched")
         shutil.rmtree(stage, ignore_errors=True)
         return False
 
-    def grab(item):
-        name, url = item
-        dst = os.path.join(stage, "shards", name)
-        tmp = dst + ".part"
-        for _ in range(3):
-            try:
-                r = urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=180)
-                with r, open(tmp, "wb") as f:
-                    shutil.copyfileobj(r, f)
-                os.replace(tmp, dst)
-                return True
-            except Exception:
-                time.sleep(3)
-        print(f"failed: {name}")
+    db_asset = assets.get("anilist.db.gz")
+    if not db_asset:
+        print("release has no anilist.db.gz asset; prior set untouched")
+        shutil.rmtree(stage, ignore_errors=True)
         return False
 
     t0 = time.time()
-    with concurrent.futures.ThreadPoolExecutor(12) as ex:
-        ok = list(ex.map(grab, shard_assets.items()))
-    if not all(ok):
-        print(f"download incomplete ({ok.count(False)} shards failed); prior set untouched")
+    db_gz = os.path.join(stage, "anilist.db.gz")
+    for _ in range(3):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(db_asset["url"], headers=UA), timeout=600) as r, open(db_gz, "wb") as f:
+                shutil.copyfileobj(r, f)
+            break
+        except Exception as ex:
+            print(f"download failed ({ex}); retrying")
+            time.sleep(3)
+    else:
+        print("anilist.db.gz download failed; prior set untouched")
         shutil.rmtree(stage, ignore_errors=True)
         return False
 
-    bad = verify_shards(stage, manifest)
-    if bad:
-        print(f"sha256 mismatch on {len(bad)} shards (first: {bad[0]}); prior set untouched")
+    want = db_asset["digest"].removeprefix("sha256:").strip().lower()
+    if want and sha256_file(db_gz) != want:
+        print(f"sha256 mismatch on anilist.db.gz (want {want}); prior set untouched")
         shutil.rmtree(stage, ignore_errors=True)
         return False
+
+    db_tmp = os.path.join(stage, "anilist.db.tmp")
+    with gzip.open(db_gz, "rb") as src, open(db_tmp, "wb") as dst:
+        shutil.copyfileobj(src, dst)
+    os.remove(db_gz)
+    db = os.path.join(stage, "anilist.db")
+    os.replace(db_tmp, db)
+    if not db_ok(db, expect_rows):
+        print("anilist.db failed quick_check / totalAnime count; prior set untouched")
+        shutil.rmtree(stage, ignore_errors=True)
+        return False
+    c = sqlite3.connect(db)
+    c.execute("CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value TEXT)")
+    c.execute("INSERT OR REPLACE INTO sync_state(key,value) VALUES (?,?)", ("bootstrap_complete", "1"))
+    c.commit(); c.close()
+    print(f"prepared anilist.db ({os.path.getsize(db)} bytes, {expect_rows} anime)")
 
     rel_dir = os.path.join(BASE, f"rel-{tag}")
     if os.path.lexists(rel_dir):
         shutil.rmtree(rel_dir)
     os.rename(stage, rel_dir)
     promote(rel_dir)
-    print(f"downloaded+verified {len(shard_assets)} shards in {time.time() - t0:.0f}s; promoted {tag}")
+    print(f"downloaded+verified {tag} in {time.time() - t0:.0f}s; promoted")
     return True
 
 
@@ -166,10 +190,10 @@ def adopt(tag, assets):
     if mtag != tag:
         print(f"existing mirror-data holds {mtag}, release is {tag}; downloading instead")
         return sync_new(tag, assets)
+    db = os.path.join(LIVE, "anilist.db")
     print("existing corpus matches latest release; verifying before adopting")
-    bad = verify_shards(LIVE, json.load(open(os.path.join(LIVE, "shard_manifest.json"))))
-    if bad:
-        print(f"local corpus corrupt on {len(bad)} shards (first: {bad[0]}); downloading instead")
+    if not os.path.exists(db) or not db_ok(db):
+        print("local anilist.db missing or corrupt; downloading instead")
         return sync_new(tag, assets)
     rel_dir = os.path.join(BASE, f"rel-{tag}")
     if os.path.lexists(rel_dir):
@@ -206,7 +230,7 @@ def restart_and_warm():
     data swap; restart the engine right after promotion (only on release-swap
     days), then re-fill the hot surface so first users hit warm caches."""
     try:
-        subprocess.run(["systemctl", "--user", "restart", "anilist-mirror.service"], check=True, timeout=90)
+        subprocess.run(["systemctl", "--user", "restart", "anilist-mirror.service", "anilist-mirror-2.service"], check=True, timeout=90)
     except Exception as ex:
         print(f"engine restart failed: {ex}")
         return
