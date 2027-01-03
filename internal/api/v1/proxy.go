@@ -1725,7 +1725,48 @@ func retryAfterDelay(resp *http.Response) time.Duration {
 	return delay
 }
 
+// flixSubtitleAltURL maps a FlixCloud subtitle CDN URL to its sibling host.
+// FlixCloud mirrors each sidecar on two subtitle CDNs (lostdreamland.cc and
+// fernbucket.cc, exposed in the embed page as subtitle_host and fallback);
+// replication is per-object, so one host can 404 a file the other serves. When
+// a subtitle 404s on its host, retrying the identical path on the sibling
+// recovers it (measured live 2027-01-02: anime 177149 ep1 lostdreamland 404,
+// fernbucket 200).
+func flixSubtitleAltURL(u *url.URL) *url.URL {
+	if u == nil || !strings.Contains(strings.ToLower(u.Path), "/subtitles/") {
+		return nil
+	}
+	host := strings.ToLower(u.Hostname())
+	var alt string
+	switch host {
+	case "lostdreamland.cc":
+		alt = "fernbucket.cc"
+	case "fernbucket.cc":
+		alt = "lostdreamland.cc"
+	default:
+		return nil
+	}
+	c := *u
+	c.Host = alt
+	return &c
+}
+
 func (h *Handlers) doRequest(req *http.Request, https bool) (*http.Response, error) {
+	resp, err := h.doRequestHost(req, https)
+	if err == nil && resp.StatusCode == http.StatusNotFound {
+		if alt := flixSubtitleAltURL(req.URL); alt != nil {
+			io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			altReq := req.Clone(req.Context())
+			altReq.URL = alt
+			altReq.Host = ""
+			return h.doRequestHost(altReq, https)
+		}
+	}
+	return resp, err
+}
+
+func (h *Handlers) doRequestHost(req *http.Request, https bool) (*http.Response, error) {
 	// The uTLS fingerprinting chain (h2 → h1 → native Go TLS) exists to get
 	// past CDN bot detection. Every transport dials through baseDialer, whose
 	// ssrfGuardControl re-validates the resolved IP on each connection, so

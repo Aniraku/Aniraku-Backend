@@ -81,15 +81,40 @@ func stubProxy(rt *stubRT) *freeProxy {
 	return &freeProxy{url: "stub", client: &http.Client{Transport: rt}}
 }
 
-// A pool whose healthy entries serve the object spreads requests across
-// them round-robin; when the first proxy fails, the request fails over to
-// the next healthy one and the dead proxy is penalised.
-func TestFlixFreePoolRoundRobinAndFailover(t *testing.T) {
+// pick prefers the faster (earlier) entry, the least-loaded one when the
+// faster is busy, never retries an already-tried proxy, and puts proxies
+// that have failed behind healthy ones.
+func TestFlixFreePoolPick(t *testing.T) {
+	fast := &freeProxy{url: "fast"}
+	slow := &freeProxy{url: "slow"}
+	cands := []*freeProxy{fast, slow}
+
+	if got := (&flixFreePool{}).pick(cands, map[*freeProxy]bool{}); got != fast {
+		t.Errorf("idle pick = %v, want fast", got.url)
+	}
+	fast.inflight.Store(2)
+	if got := (&flixFreePool{}).pick(cands, map[*freeProxy]bool{}); got != slow {
+		t.Errorf("busy-fast pick = %v, want slow", got.url)
+	}
+	fast.inflight.Store(0)
+	fast.fails.Store(1)
+	if got := (&flixFreePool{}).pick(cands, map[*freeProxy]bool{}); got != slow {
+		t.Errorf("failed-fast pick = %v, want slow", got.url)
+	}
+	fast.fails.Store(0)
+	if got := (&flixFreePool{}).pick(cands, map[*freeProxy]bool{fast: true}); got != slow {
+		t.Errorf("tried-fast pick = %v, want slow", got.url)
+	}
+}
+
+// Sequential requests ride the fastest proxy; when it fails the request
+// fails over to the next healthy one and the dead proxy is penalised.
+func TestFlixFreePoolFailover(t *testing.T) {
 	rtA := &stubRT{status: 200, body: "from-a"}
 	rtB := &stubRT{status: 200, body: "from-b"}
 	p := &flixFreePool{attemptTimeout: 2e9}
 	p.healthy = []*freeProxy{stubProxy(rtA), stubProxy(rtB)}
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 3; i++ {
 		req, _ := http.NewRequest("GET", "https://lostdreamland.cc/subtitles/x/a.srt", nil)
 		resp, err := p.Do(req)
 		if err != nil {
@@ -97,14 +122,13 @@ func TestFlixFreePoolRoundRobinAndFailover(t *testing.T) {
 		}
 		resp.Body.Close()
 	}
-	if rtA.hits.Load() == 0 || rtB.hits.Load() == 0 {
-		t.Errorf("round-robin did not spread requests: a=%d b=%d", rtA.hits.Load(), rtB.hits.Load())
+	if rtA.hits.Load() != 3 || rtB.hits.Load() != 0 {
+		t.Errorf("sequential requests must ride the fastest proxy: a=%d b=%d", rtA.hits.Load(), rtB.hits.Load())
 	}
 
 	rtDead := &stubRT{status: 0}
 	p2 := &flixFreePool{attemptTimeout: 2e9}
 	p2.healthy = []*freeProxy{stubProxy(rtDead), stubProxy(rtB)}
-	p2.rr.Store(0) // next Add(1)-1 = 0: start at dead
 	req, _ := http.NewRequest("GET", "https://lostdreamland.cc/v1/x/seg-0.webp", nil)
 	resp, err := p2.Do(req)
 	if err != nil {
@@ -147,20 +171,34 @@ func TestFlixFreePoolEmpty(t *testing.T) {
 	}
 }
 
-// A proxy reaching the fail threshold drops out of the snapshot until a
-// refresh replaces the set.
-func TestFlixFreePoolDropsDeadAfterMaxFails(t *testing.T) {
+// A proxy that fails is deprioritised on the next request (the healthy one
+// is picked first) and drops out of the snapshot after max fails.
+func TestFlixFreePoolDeprioritisesAndDropsDead(t *testing.T) {
 	rtDead := &stubRT{status: 0}
 	rtGood := &stubRT{status: 200, body: "ok"}
 	p := &flixFreePool{attemptTimeout: 2e9}
-	p.healthy = []*freeProxy{stubProxy(rtDead), stubProxy(rtGood)}
-	for i := 0; i < 3; i++ {
-		p.rr.Store(0) // start every call at the dead proxy
-		req, _ := http.NewRequest("GET", "https://lostdreamland.cc/x", nil)
-		resp, err := p.Do(req)
-		if err == nil {
-			resp.Body.Close()
-		}
+	dead := stubProxy(rtDead)
+	p.healthy = []*freeProxy{dead, stubProxy(rtGood)}
+
+	req, _ := http.NewRequest("GET", "https://lostdreamland.cc/x", nil)
+	resp, err := p.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	// Next request goes straight to the good proxy; the dead one is skipped.
+	resp, err = p.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if n := rtDead.hits.Load(); n != 1 {
+		t.Errorf("dead proxy hit %d times, want 1 (deprioritised after failure)", n)
+	}
+
+	for i := 0; i < flixFreePoolMaxFails; i++ {
+		dead.fails.Add(1)
 	}
 	if n := len(p.snapshot()); n != 1 {
 		t.Errorf("snapshot = %d, want 1 after dead proxy exceeds max fails", n)
@@ -208,5 +246,79 @@ func TestFlixFreePoolGeoAPIPage(t *testing.T) {
 	}
 	if !strings.HasPrefix(u.RawQuery, "limit=100") || !strings.HasSuffix(u.RawQuery, "page=3") {
 		t.Errorf("bad geo API query: %s", u.String())
+	}
+}
+
+// FlixCloud mirrors sidecars across sibling subtitle CDNs; a 404 on one host
+// must retry the identical path on the sibling (anime 177149 ep1: lostdreamland
+// 404, fernbucket 200).
+func TestFlixSubtitleAltURL(t *testing.T) {
+	for _, tc := range []struct {
+		in, want string
+	}{
+		{"https://lostdreamland.cc/subtitles/x/x_eng_2.ass", "https://fernbucket.cc/subtitles/x/x_eng_2.ass"},
+		{"https://fernbucket.cc/subtitles/x/x_eng_2.ass", "https://lostdreamland.cc/subtitles/x/x_eng_2.ass"},
+		{"https://lostdreamland.cc/subtitles/x/x.sup", "https://fernbucket.cc/subtitles/x/x.sup"},
+		{"https://lostdreamland.cc/v1/x/seg-0.webp", ""},
+		{"https://vault-97.yondercdn.space/subtitles/x/x_eng_2.ass", ""},
+		{"https://lostdreamland.cc/other/x.ass", ""},
+	} {
+		u, err := url.Parse(tc.in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := ""
+		if alt := flixSubtitleAltURL(u); alt != nil {
+			got = alt.String()
+		}
+		if got != tc.want {
+			t.Errorf("flixSubtitleAltURL(%s) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestFlixSubtitleProbeTargets(t *testing.T) {
+	got := flixSubtitleProbeTargets("https://lostdreamland.cc/subtitles/x/x.srt")
+	if len(got) != 2 || got[0] != "https://lostdreamland.cc/subtitles/x/x.srt" ||
+		got[1] != "https://fernbucket.cc/subtitles/x/x.srt" {
+		t.Errorf("probe targets = %v", got)
+	}
+	seg := flixSubtitleProbeTargets("https://lostdreamland.cc/v1/x/seg-0.webp")
+	if len(seg) != 1 || seg[0] != "https://lostdreamland.cc/v1/x/seg-0.webp" {
+		t.Errorf("segment probe targets = %v", seg)
+	}
+}
+
+type altHostRT struct {
+	seen []string
+}
+
+func (rt *altHostRT) RoundTrip(r *http.Request) (*http.Response, error) {
+	rt.seen = append(rt.seen, r.URL.Host)
+	status, body := 404, `{"error":"Item not found"}`
+	if r.URL.Host == "fernbucket.cc" {
+		status, body = 200, "subtitle-bytes"
+	}
+	return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+}
+
+// A subtitle 404 on one FlixCloud subtitle CDN retries the sibling host and
+// returns its 200 without surfacing the miss.
+func TestDoRequestFlixSubtitleHostFallback(t *testing.T) {
+	rt := &altHostRT{}
+	h := &Handlers{}
+	h.proxyH2Client = &http.Client{Transport: rt}
+	req, _ := http.NewRequest("GET", "https://lostdreamland.cc/subtitles/x/x_eng_2.ass", nil)
+	req.Header.Set("Referer", "https://flixcloud.cc/")
+	resp, err := h.doRequest(req, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200 via sibling host (seen %v)", resp.StatusCode, rt.seen)
+	}
+	if len(rt.seen) != 2 || rt.seen[1] != "fernbucket.cc" {
+		t.Errorf("hosts tried = %v, want lostdreamland then fernbucket", rt.seen)
 	}
 }

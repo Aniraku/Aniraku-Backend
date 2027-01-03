@@ -27,9 +27,10 @@ import (
 // while residential IPs get the real bytes. This pool scrapes the public
 // Geonode proxy list, keeps only non-hosting (residential ISP) candidates,
 // probes them against a real FlixCloud object, and holds the ones that
-// actually serve a segment at usable speed. Requests are spread
-// round-robin across the healthy set so parallel HLS segment fetches add
-// up to their combined bandwidth, with failure failover to the next proxy.
+// actually serve a segment at usable speed. Each request takes the
+// least-loaded healthy proxy (ties to the fastest), so sequential segments
+// ride the fastest exit and parallel ones spread across the set; a failed
+// attempt fails over to the next candidate.
 const (
 	flixFreePoolGeoAPI = "https://proxylist.geonode.com/api/proxy-list?limit=100&sort_by=lastChecked&sort_type=desc&protocols=http%2Chttps%2Csocks4%2Csocks5&page="
 	flixFreePoolPages  = 10
@@ -42,16 +43,22 @@ const (
 	flixFreePoolDefaultSeg = "https://lostdreamland.cc/v1/46964815-8f2e-4ead-893f-aa0a77996921/seg-0-f1-v1-a0.webp"
 	flixFreePoolUA         = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
-	flixFreePoolRefresh     = 15 * time.Minute
-	flixFreePoolProbeJob    = 6 * time.Second
-	flixFreePoolSpeedJob    = 12 * time.Second
-	flixFreePoolSpeedBytes  = 256 << 10
-	flixFreePoolMinBytes    = 64 << 10
-	flixFreePoolMinKBps     = 80
-	flixFreePoolMaxHealthy  = 24
+	flixFreePoolRefresh  = 15 * time.Minute
+	flixFreePoolProbeJob = 6 * time.Second
+	flixFreePoolSpeedJob = 14 * time.Second
+	// A segment body that stalls this long is aborted so the player gets an
+	// error (and retries) instead of an indefinite spinner.
+	flixFreePoolStall      = 10 * time.Second
+	flixFreePoolSpeedBytes = 512 << 10
+	flixFreePoolMinBytes   = 128 << 10
+	// Real-time HLS playback needs a proxy that can move a ~2-3 MB segment
+	// in well under its ~6s duration; the freed Geonode residential exits
+	// top out around 200-350 KB/s, so only those are kept.
+	flixFreePoolMinKBps     = 150
+	flixFreePoolMaxHealthy  = 8
 	flixFreePoolProbeWorker = 60
 	flixFreePoolSpeedWorker = 20
-	flixFreePoolMaxAttempts = 4
+	flixFreePoolMaxAttempts = 3
 	flixFreePoolMaxFails    = 3
 )
 
@@ -71,13 +78,14 @@ type flixFreePool struct {
 
 	mu      sync.RWMutex
 	healthy []*freeProxy
-	rr      atomic.Uint64
 }
 
 type freeProxy struct {
-	url    string
-	client *http.Client
-	fails  atomic.Int32
+	url      string
+	client   *http.Client
+	fails    atomic.Int32
+	inflight atomic.Int32 // active body transfers; least-loaded is picked first
+	kbps     int          // measured probe throughput, 0 until scored
 }
 
 // flixFreePoolEnabled reports whether ANIRAKU_SEGMENT_FREE_POOL opts in.
@@ -94,7 +102,7 @@ func newFlixFreePool(log zerolog.Logger) *flixFreePool {
 		log:            log,
 		api:            flixFreePoolGeoAPI,
 		http:           netguard.NewHTTPClient(20 * time.Second),
-		attemptTimeout: 6 * time.Second,
+		attemptTimeout: 5 * time.Second,
 		refresh:        flixFreePoolRefresh,
 	}
 	p.probeURL.Store(flixFreePoolDefaultSub)
@@ -131,6 +139,20 @@ func (p *flixFreePool) noteURL(u *url.URL) {
 	}
 }
 
+// flixSubtitleProbeTargets returns target plus its FlixCloud sibling-host
+// mirror (deduped) so the stage-1 probe succeeds if either subtitle CDN serves.
+func flixSubtitleProbeTargets(target string) []string {
+	u, err := url.Parse(target)
+	if err != nil {
+		return nil
+	}
+	out := []string{target}
+	if alt := flixSubtitleAltURL(u); alt != nil {
+		out = append(out, alt.String())
+	}
+	return out
+}
+
 func (p *flixFreePool) snapshot() []*freeProxy {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -143,23 +165,28 @@ func (p *flixFreePool) snapshot() []*freeProxy {
 	return out
 }
 
-// Do fetches req through the healthy proxy set, rotating the starting proxy
-// per call (round-robin) and failing over across up to flixFreePoolMaxAttempts
-// candidates. It implements the same contract as an *http.Client.Do for the
-// FlixCloud egress call site.
+// Do fetches req through the healthy proxy set. The least-loaded proxy is
+// picked first (ties resolve to the faster proxy, since healthy is sorted
+// by measured speed), so sequential segment fetches ride the fastest exit
+// and parallel ones spread across the set. Up to flixFreePoolMaxAttempts
+// candidates are tried per request, failing over on any error.
 func (p *flixFreePool) Do(req *http.Request) (*http.Response, error) {
 	cands := p.snapshot()
 	if len(cands) == 0 {
 		return nil, errFlixFreePoolEmpty
 	}
-	start := int(p.rr.Add(1)-1) % len(cands)
+	tried := make(map[*freeProxy]bool, len(cands))
 	attempts := flixFreePoolMaxAttempts
 	if attempts > len(cands) {
 		attempts = len(cands)
 	}
 	var lastErr error
 	for i := 0; i < attempts; i++ {
-		c := cands[(start+i)%len(cands)]
+		c := p.pick(cands, tried)
+		if c == nil {
+			break
+		}
+		tried[c] = true
 		resp, err := p.try(c, req)
 		if err == nil {
 			c.fails.Store(0)
@@ -171,19 +198,49 @@ func (p *flixFreePool) Do(req *http.Request) (*http.Response, error) {
 			return nil, req.Context().Err()
 		}
 	}
+	if lastErr == nil {
+		lastErr = errFlixFreePoolEmpty
+	}
 	return nil, lastErr
+}
+
+// pick chooses the next untried candidate: proxies that have not failed
+// since the last refresh first, then least in-flight, ties going to the
+// earlier (faster) entry.
+func (p *flixFreePool) pick(cands []*freeProxy, tried map[*freeProxy]bool) *freeProxy {
+	var best *freeProxy
+	for _, c := range cands {
+		if tried[c] {
+			continue
+		}
+		if best == nil || betterProxy(c, best) {
+			best = c
+		}
+	}
+	return best
+}
+
+func betterProxy(a, b *freeProxy) bool {
+	aBad, bBad := a.fails.Load() > 0, b.fails.Load() > 0
+	if aBad != bBad {
+		return !aBad
+	}
+	return a.inflight.Load() < b.inflight.Load()
 }
 
 // try runs one attempt against one proxy. A timer bounds the header phase
 // (dead/blackholed proxies); once headers arrive the timer is disarmed and
 // the request context stays alive until the caller closes resp.Body, so
-// segment bodies stream at full length.
+// segment bodies stream at full length. The proxy's in-flight count is
+// held until the body is closed.
 func (p *flixFreePool) try(c *freeProxy, req *http.Request) (*http.Response, error) {
 	ctx, cancel := context.WithCancel(req.Context())
 	timer := time.AfterFunc(p.attemptTimeout, cancel)
 	r2 := req.Clone(ctx)
+	c.inflight.Add(1)
 	resp, err := c.client.Transport.RoundTrip(r2)
 	if !timer.Stop() {
+		c.inflight.Add(-1)
 		if err == nil && resp != nil {
 			resp.Body.Close()
 		}
@@ -191,27 +248,63 @@ func (p *flixFreePool) try(c *freeProxy, req *http.Request) (*http.Response, err
 		return nil, context.DeadlineExceeded
 	}
 	if err != nil {
+		c.inflight.Add(-1)
 		cancel()
 		return nil, err
 	}
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound || isRetryableUpstreamStatus(resp.StatusCode) {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		resp.Body.Close()
+		c.inflight.Add(-1)
 		cancel()
 		return nil, fmt.Errorf("free proxy %s: upstream %d", c.url, resp.StatusCode)
 	}
-	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
+	// One in-flight slot stays held until the body is closed. A watchdog
+	// aborts the transfer if the proxy stops delivering bytes mid-body, so
+	// the player sees an error instead of hanging.
+	var lastRead atomic.Int64
+	lastRead.Store(time.Now().UnixNano())
+	go func() {
+		t := time.NewTicker(2 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-t.C:
+				if now.Sub(time.Unix(0, lastRead.Load())) > flixFreePoolStall {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel, lastRead: &lastRead,
+		onClose: func() { c.inflight.Add(-1) }}
 	return resp, nil
 }
 
 type cancelOnCloseBody struct {
 	io.ReadCloser
-	cancel context.CancelFunc
+	cancel   context.CancelFunc
+	lastRead *atomic.Int64
+	onClose  func()
+}
+
+func (b *cancelOnCloseBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 && b.lastRead != nil {
+		b.lastRead.Store(time.Now().UnixNano())
+	}
+	return n, err
 }
 
 func (b *cancelOnCloseBody) Close() error {
 	err := b.ReadCloser.Close()
 	b.cancel()
+	if b.onClose != nil {
+		b.onClose()
+	}
 	return err
 }
 
@@ -234,17 +327,27 @@ func (p *flixFreePool) refreshOnce() {
 		segURL = flixFreePoolDefaultSeg
 	}
 
-	// Stage 1: can this proxy reach a real FlixCloud subtitle at all?
-	probeReach := func(target string) []*freeProxy {
+	// Stage 1: can this proxy reach a real FlixCloud subtitle at all? The
+	// subtitle CDN mirrors live on sibling hosts and an object can be missing
+	// on one (or be datacenter-blocked there), so one reachable host is enough.
+	probeReach := func(targets []string) []*freeProxy {
 		return p.runStage(cands, flixFreePoolProbeWorker, func(c *freeProxy) bool {
-			body, ok := p.rangedGet(c, target, 1023, flixFreePoolProbeJob)
-			return ok && len(body) > 0 && body[0] != '{'
+			for _, target := range targets {
+				body, ok := p.rangedGet(c, target, 1023, flixFreePoolProbeJob)
+				if ok && len(body) > 0 && body[0] != '{' {
+					return true
+				}
+			}
+			return false
 		})
 	}
-	reach := probeReach(probeURL)
-	if len(reach) == 0 && probeURL != flixFreePoolDefaultSub {
-		probeURL = flixFreePoolDefaultSub
-		reach = probeReach(probeURL)
+	targets := flixSubtitleProbeTargets(probeURL)
+	if len(targets) == 0 {
+		targets = []string{flixFreePoolDefaultSub}
+	}
+	reach := probeReach(targets)
+	if len(reach) == 0 && len(targets) == 1 && targets[0] != flixFreePoolDefaultSub {
+		reach = probeReach([]string{flixFreePoolDefaultSub})
 	}
 
 	// Stage 2: can it move a meaningful chunk of a real video segment, and
@@ -280,6 +383,7 @@ func (p *flixFreePool) refreshOnce() {
 	}
 	next := make([]*freeProxy, 0, len(scoredList))
 	for _, s := range scoredList {
+		s.c.kbps = s.kbps
 		next = append(next, s.c)
 	}
 	p.mu.Lock()
