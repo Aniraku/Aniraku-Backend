@@ -283,12 +283,14 @@ inside source comments.
 - `ANIRAKU_SEGMENT_FREE_POOL=1` enables `internal/api/v1/proxy_flixpool.go`:
   every 15 min it pulls 10 pages of the Geonode public proxy list, drops
   hosting-ASN candidates (`geonodeHostingWords`), probes the rest against a
-  live FlixCloud subtitle (1 KB range) and then a live segment (256 KB range,
-  >=80 KB/s), and keeps up to 24 healthy proxies sorted by measured speed.
-  `doRequest` rotates round-robin across them (so parallel HLS segment
-  fetches add up), fails over up to 4 candidates per request with a 6s
-  header-phase timer (the body streams unbounded after headers), then falls
-  back to `ANIRAKU_SEGMENT_PROXY` and finally direct egress.
+  live FlixCloud subtitle on BOTH subtitle CDN hosts (1 KB range) and then a
+  live segment (512 KB range, >=150 KB/s, >=128 KB moved), and keeps up to 8
+  healthy proxies sorted by measured speed.
+  `doRequest` picks the least-loaded healthy proxy (ties to the faster) so
+  sequential segments ride the fastest exit and parallel fetches spread; it
+  fails over up to 3 candidates per request with a 5s header-phase timer, a
+  10s mid-body stall watchdog, then falls back to `ANIRAKU_SEGMENT_PROXY` and
+  finally direct egress.
 - Probe targets self-update from live traffic (`noteURL`), so a retired
   FlixCloud object cannot poison health checks; the stage-1 probe also retries
   with the built-in default subtitle URL when the live one matches nothing.
@@ -297,3 +299,15 @@ inside source comments.
   real segment in 20s; top speed 280-350 KB/s for 1 MB. Free residential
   proxies are unstable by nature: the pool refreshes every 15 min and fails
   over between proxies, so expect some slow segments and occasional misses.
+
+- FlixCloud sidecars are mirrored per-object across two subtitle CDN hosts
+  (`lostdreamland.cc` and `fernbucket.cc`; the embed exposes `subtitle_host`
+  and `subtitle_fallback_host`). Replication is not symmetric: measured
+  2027-01-02, anime 177149 ep1 `.../6f5e4fc2-..._eng_2.ass` is 404 on
+  `lostdreamland.cc` (residential and every tested proxy) but 200 on
+  `fernbucket.cc` and `vault-97.yondercdn.space`, while the other 209 sampled
+  sidecars were 200 on both. `doRequest` now retries an identical subtitle
+  path on the sibling host on 404 (`flixSubtitleAltURL`), so Yokan (v=1,
+  lostdreamland) serves the same WebVTT as Monaka (v=2, fernbucket).
+  Verified live after deploy: both 177149 subtitle k-links 200 `text/vtt`
+  29635 B in 0.4-2.9s, segment chain 200 `video/mp2t`.
